@@ -270,43 +270,48 @@ describe("Plain internal investigations", () => {
     assert.ok(!String(f.calls.at(-1)?.[3]).includes(draft.markdown));
   });
 
-  it("lets a matching active Hub investigation finish without requesting another workflow", async () => {
-    const { f, event, execute, message } = await correctionFixture();
-    const newerNote = {
-      ...event,
-      eventId: "e_new",
-      noteId: "n_new",
-      deliveryId: "d_new",
-      timestamp: message.timestamp.iso8601,
-    };
-    const accepted = await f.database.persistPlainEvent({
-      ...f.external,
-      source: newerNote.source,
-      deliveryId: newerNote.deliveryId,
-      resourceId: newerNote.conversationKey,
-      payload: newerNote,
-    });
-    assert.ok(accepted.status === "accepted");
-    const provider = createPlainProvider({
-      ...f,
-      configurationStoreForProject: () => f.store,
-      connectionsForProject: () => {
-        throw new Error("unused");
-      },
-    });
-    const engine = new DurableWorkflowEngine({
-      database: f.database,
-      entitlements: null,
-      providers: [provider],
-    });
-    await engine.enqueue(accepted.event);
-    await execute();
-    assert.deepEqual(
-      f.calls.map(([kind]) => kind),
-      ["note"],
-    );
-    assert.match(String(f.calls[0]?.[3]), /investigation already covers/u);
-  });
+  it.each([true, false])(
+    "deduplicates only a covering investigation from the shared workflow (match=%s)",
+    async (matching) => {
+      const { f, event, execute, message } = await correctionFixture();
+      f.client.sourceWorkflow = async (_thread, _customer, note) =>
+        note === "n_new" && !matching ? "wf_other" : "wf_shared";
+      const newerNote = {
+        ...event,
+        eventId: "e_new",
+        noteId: "n_new",
+        deliveryId: "d_new",
+        timestamp: message.timestamp.iso8601,
+      };
+      const accepted = await f.database.persistPlainEvent({
+        ...f.external,
+        source: newerNote.source,
+        deliveryId: newerNote.deliveryId,
+        resourceId: newerNote.conversationKey,
+        payload: newerNote,
+      });
+      assert.ok(accepted.status === "accepted");
+      const provider = createPlainProvider({
+        ...f,
+        configurationStoreForProject: () => f.store,
+        connectionsForProject: () => {
+          throw new Error("unused");
+        },
+      });
+      const engine = new DurableWorkflowEngine({
+        database: f.database,
+        entitlements: null,
+        providers: [provider],
+      });
+      await engine.enqueue(accepted.event);
+      await execute();
+      assert.deepEqual(
+        f.calls.map(([kind]) => kind),
+        matching ? ["note"] : ["rerun", "note"],
+      );
+      if (matching) assert.match(String(f.calls[0]?.[3]), /investigation already covers/u);
+    },
+  );
 
   it("admits one Hub investigation when the correction and native follow-up produce concurrent notes", async () => {
     const { f, event, message } = await correctionFixture();

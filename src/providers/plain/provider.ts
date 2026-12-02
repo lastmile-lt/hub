@@ -288,27 +288,33 @@ interface DraftDelivery {
   notice?: string;
 }
 
-async function activeDraftCutoff(
-  database: Database,
-  binding: PlainEventBinding,
-  event: PlainEvent,
-): Promise<number> {
+async function activeDraftCutoff(options: ReplyOptions, event: PlainEvent): Promise<number> {
+  const { binding, database, client, draftWorkflowId } = options;
   const runs = await database.listRunningTriggerRunsForProject(binding.projectId);
   let cutoff = -Infinity;
   for (const run of runs) {
     const current = outputSchema.safeParse(run.outputContext);
-    if (!current.success) continue;
+    if (!current.success || current.data.organizationId !== binding.organizationId) continue;
     const other = current.data.event;
     if (
-      current.data.organizationId === binding.organizationId &&
-      other.workspaceId === binding.workspaceId &&
-      other.agentId === binding.agentId &&
-      other.source === "plain.note" &&
-      other.threadId === event.threadId &&
-      other.customerId === event.customerId &&
-      other.text.trimStart().startsWith("[suggest-reply]")
+      other.workspaceId !== binding.workspaceId ||
+      other.agentId !== binding.agentId ||
+      other.source !== "plain.note" ||
+      other.threadId !== event.threadId ||
+      other.customerId !== event.customerId ||
+      !other.threadId ||
+      !other.customerId ||
+      !other.noteId ||
+      !other.text.trimStart().startsWith("[suggest-reply]")
     )
-      cutoff = Math.max(cutoff, Date.parse(other.timestamp));
+      continue;
+    const timestamp = Date.parse(other.timestamp);
+    if (
+      timestamp > cutoff &&
+      (await client.sourceWorkflow(other.threadId, other.customerId, other.noteId)) ===
+        draftWorkflowId
+    )
+      cutoff = timestamp;
   }
   return cutoff;
 }
@@ -338,7 +344,7 @@ export function routePlainDraftNotes(
       threadId,
     ]);
     return options.database.withAdvisoryLock(lock, async () => {
-      const cutoff = await activeDraftCutoff(options.database, options.binding, event);
+      const cutoff = await activeDraftCutoff(options, event);
       if (Number.isFinite(cutoff)) {
         const { thread } = await options.client.draftState(threadId);
         const latest = thread?.timelineEntries.edges[0]?.node;
@@ -367,7 +373,7 @@ async function refreshAfterCorrection(
     "A newer customer message arrived. An investigation already covers it. The previous draft was discarded.";
   const workflowId = options.draftWorkflowId;
   if (!workflowId || !event.noteId || !event.customerId) return manual;
-  const { client, database, binding } = options;
+  const { client } = options;
   try {
     if ((await client.sourceWorkflow(threadId, event.customerId, event.noteId)) !== workflowId)
       return manual;
@@ -391,7 +397,7 @@ async function refreshAfterCorrection(
     )
       return covered;
     const since = Date.parse(latest.timestamp.iso8601);
-    if ((await activeDraftCutoff(database, binding, event)) >= since) return covered;
+    if ((await activeDraftCutoff(options, event)) >= since) return covered;
     if (await client.workflowCoversMessage(threadId, workflowId, since)) return covered;
   } catch {
     return "A newer customer message arrived. The previous draft was discarded. Hub could not verify the originating workflow or its runs. Check its history before rerunning.";
