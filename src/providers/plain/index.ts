@@ -5,7 +5,12 @@ import type { ProviderRegistration } from "../registration.js";
 import { outputContextProvider } from "../../execution-capabilities/outputs.js";
 import { createPlainClient, type PlainClient } from "./client.js";
 import { readPlainConfiguration, type PlainConfiguration } from "./config.js";
-import { createPlainProvider, createPlainReplyExecutor, plainReplyTool } from "./provider.js";
+import {
+  createPlainProvider,
+  createPlainReplyExecutor,
+  plainReplyTool,
+  routePlainDraftNotes,
+} from "./provider.js";
 import { createPlainWebhookSource } from "./webhook.js";
 
 /**
@@ -70,6 +75,18 @@ export async function createPlainRegistration(options: {
   // API operation as well as webhook intake until the configured identity is verified.
   const verifiedClient: PlainClient = {
     identity: () => client.identity(),
+    sourceWorkflow: (...args) => {
+      requireVerified();
+      return client.sourceWorkflow(...args);
+    },
+    workflowCoversMessage: (...args) => {
+      requireVerified();
+      return client.workflowCoversMessage(...args);
+    },
+    triggerWorkflow: (...args) => {
+      requireVerified();
+      return client.triggerWorkflow(...args);
+    },
     draftState: (id) => {
       requireVerified();
       return client.draftState(id);
@@ -103,6 +120,12 @@ export async function createPlainRegistration(options: {
       return client.setStatus(id, status);
     },
   };
+  const replyOptions = {
+    database,
+    client: verifiedClient,
+    binding,
+    draftWorkflowId: configuration.draftWorkflowId,
+  };
   const scheduleVerification = (handler: TriggerHandler, delay: number) => {
     timer = setTimeout(() => {
       checking = (async () => {
@@ -111,7 +134,7 @@ export async function createPlainRegistration(options: {
           if (identity.workspaceId !== binding.workspaceId || identity.agentId !== binding.agentId)
             throw new Error("plain_api_identity_mismatch");
           if (!running) return;
-          await source.start(handler);
+          await source.start(routePlainDraftNotes(replyOptions, handler));
           verified = running;
         } catch {
           // Do not log upstream error bodies, which may contain sensitive data.
@@ -165,7 +188,7 @@ export async function createPlainRegistration(options: {
         type: "plain.reply",
         tool: plainReplyTool,
         available: outputContextProvider("plain"),
-        execute: createPlainReplyExecutor({ database, client: verifiedClient, binding }),
+        execute: createPlainReplyExecutor(replyOptions),
       },
     ],
     requests: [

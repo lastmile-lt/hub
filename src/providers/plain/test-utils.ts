@@ -27,14 +27,14 @@ export function discussionEvent() {
     },
   };
 }
-export async function fixture() {
+export async function fixture(source: "plain.note" | "plain.discussion" = "plain.discussion") {
   const database = createMemoryDatabase();
   const active = await createActiveProjectConfiguration(database, {
     environments: [{ name: "runner", kind: "daemon", daemon: "runner", cwd: "/repo" }],
     triggers: [
       {
         name: "plain-support",
-        on: "plain.discussion",
+        on: source,
         max_runtime: "10m",
         filters: { from_users: ["*"] },
         steps: [
@@ -80,6 +80,15 @@ export async function fixture() {
         customer: { id: "c_example", fullName: "Example customer", company: null },
         timelineEntries: { edges: [], pageInfo: { hasPreviousPage: false } },
       };
+    },
+    async sourceWorkflow() {
+      return null;
+    },
+    async workflowCoversMessage() {
+      throw new Error("unexpected workflow history lookup");
+    },
+    async triggerWorkflow(...args) {
+      calls.push(["rerun", ...args]);
     },
     async draftState() {
       throw new Error("unexpected draft lookup");

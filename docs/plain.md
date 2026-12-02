@@ -151,7 +151,9 @@ an internal discussion, or a request that already has an answer uses just `conte
 When the note was requested, the target message must already have existed. Hub checks the
 latest message again before posting. A closed thread, a newer customer or staff message, and an
 existing suggestion by this agent for the same message suppress the composer write. The note
-includes the reason, or an access/availability notice if Plain could not confirm the suggestion.
+includes the reason. Hub withholds the obsolete findings and draft when the thread has changed
+or freshness cannot be checked. If adding a suggestion fails after the freshness check, the
+verified-at-check-time draft remains available in the private note.
 
 To share wording across initial and follow-up investigations, put the Add note step in one
 manual Plain workflow. Invoke that workflow from the existing Thread created workflow and from
@@ -162,3 +164,23 @@ information, and the request remains unresolved. A question appearing only in an
 draft, an acknowledgement, or an already answered request should end the workflow. Keep the
 follow-up workflow unpublished until the shared action and Hub connector have been tested.
 These workflows use the existing note-mention webhook.
+
+### Customer corrections during an investigation
+
+Set `PLAIN_HUB_DRAFT_WORKFLOW_ID` to the ID of the shared published manual **Add note** workflow
+in Plain. Give the pilot key `workflowRule:read` and `workflowRule:trigger`. Keep that workflow
+dedicated to the internal agent mention. Hub checks the published definition for a single
+manual Add note action before triggering it. Disabling the optional setting stops automatic reruns.
+The workflow owns the wording of both investigations.
+
+At delivery, a newer inbound customer message makes the old result obsolete. Hub suppresses
+it in both places, even if the agent only produced internal findings for the opted-in note.
+Because a new message can materially change the answer, this check treats any newer customer
+message as a possible correction. It runs only while finishing an investigation, independently
+of the narrower Message added workflow used for later clarifications.
+
+Hub binds the rerun to the original unedited workflow note and the same customer and thread.
+Under a per-thread lock it checks for a covering Hub run, a queued or recent execution of the
+same workflow in Plain, or an existing suggestion for the latest message. The fresh workflow
+note takes the normal webhook path. If provenance, access or delivery is uncertain, the agent
+leaves support a status note and avoids blindly retrying a non-idempotent remote request.

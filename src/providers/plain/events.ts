@@ -63,6 +63,7 @@ export const PlainEventSchema = z.object({
   workspaceId: id,
   agentId: id,
   eventId: id,
+  noteId: id.optional(),
   deliveryId: id,
   source: z.enum(["plain.discussion", "plain.note", "plain.stop"]),
   conversationKey: id,
@@ -137,6 +138,7 @@ export function normalizePlainEvent(
     return {
       ...common,
       source: "plain.note",
+      noteId: p.note.id,
       // One investigation per note: later edits of a note that mentions the agent are
       // duplicates. A mention first added by an edit still starts one.
       deliveryId: JSON.stringify(["plain", workspaceId, agentId, "note", p.note.id]),
