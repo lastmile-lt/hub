@@ -158,10 +158,24 @@ const executionPage = z.object({
   }),
 });
 
+const workflowActor = z.object({
+  __typename: z.string(),
+  workflow: z.object({ id }).nullable().optional(),
+});
+const discussionOriginSchema = discussionSchema
+  .pick({ id: true, threadId: true, agent: true, status: true, type: true })
+  .extend({
+    thread: z.object({ id, customer: z.object({ id }) }).nullable(),
+    createdBy: workflowActor,
+    messages: z.object({
+      edges: z.array(z.object({ node: z.object({ id, createdBy: workflowActor }) })),
+    }),
+  });
 export interface PlainClient {
+  discussionOrigin(id: string): Promise<z.infer<typeof discussionOriginSchema> | null>;
   sourceWorkflow(threadId: string, customerId: string, noteId: string): Promise<string | null>;
   workflowCoversMessage(threadId: string, workflowId: string, since: number): Promise<boolean>;
-  triggerWorkflow(threadId: string, workflowId: string): Promise<void>;
+  triggerWorkflow(threadId: string, workflowId: string, agentId: string): Promise<void>;
   draftState(threadId: string): Promise<z.infer<typeof draftStateSchema>>;
   addGeneratedReply(threadId: string, timelineEntryId: string, markdown: string): Promise<void>;
   identity(): Promise<{ workspaceId: string; agentId: string }>;
@@ -224,6 +238,17 @@ export function createPlainClient(options: {
     if (result === undefined || result.error !== null) throw new Error("plain_mutation_error");
   }
   return {
+    async discussionOrigin(discussionId) {
+      const actor = "createdBy { __typename ... on SystemActor { workflow { id } } }";
+      const result = await query(
+        `query($id: ID!) { discussion(discussionId: $id) {
+        id threadId status type agent { id } thread { id customer { id } } ${actor}
+        messages(first: 1) { edges { node { id ${actor} } } }
+      } }`,
+        { id: discussionId },
+      );
+      return z.object({ discussion: discussionOriginSchema.nullable() }).parse(result).discussion;
+    },
     async sourceWorkflow(threadId, customerId, noteId) {
       // The signed note ID binds the request to its author. Never take a workflow ID from note text.
       let before: string | null = null;
@@ -288,7 +313,7 @@ export function createPlainClient(options: {
       } while (after);
       return false;
     },
-    async triggerWorkflow(threadId, workflowId) {
+    async triggerWorkflow(threadId, workflowId, agentId) {
       // The workflow is editable in Plain. Verify the published revision, including when
       // an unpublished edit differs from it, before letting it act on the customer thread.
       const { workflow } = publishedWorkflow.parse(
@@ -322,9 +347,20 @@ export function createPlainClient(options: {
         step.transitions.some((next) => next !== null) ||
         !z.object({ type: z.literal("manual") }).safeParse(JSON.parse(definition.trigger))
           .success ||
-        !z.object({ type: z.literal("add_note") }).safeParse(JSON.parse(step.payload)).success
+        !z
+          .union([
+            z.object({ type: z.literal("add_note") }),
+            z.object({
+              type: z.literal("start_sidekick_discussion"),
+              agentMachineUserId: z.literal(agentId),
+              markdownContent: z
+                .string()
+                .refine((value) => value.trimStart().startsWith("[suggest-reply]")),
+            }),
+          ])
+          .safeParse(JSON.parse(step.payload)).success
       )
-        throw new Error("plain_draft_workflow_not_internal_note");
+        throw new Error("plain_draft_workflow_not_internal_draft");
       await mutate("triggerWorkflow", "TriggerWorkflowInput", { threadId, workflowId });
     },
     async draftState(threadId) {

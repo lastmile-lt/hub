@@ -318,7 +318,7 @@ describe("Plain correction workflow provenance and coverage", () => {
   );
 });
 
-it.each(["add_note", "send_message"])(
+it.each(["add_note", "start_sidekick_discussion", "wrong_agent", "unmarked", "send_message"])(
   "uses the published %s action to decide whether to rerun",
   async (kind) => {
     const ops: unknown[] = [];
@@ -326,7 +326,16 @@ it.each(["add_note", "send_message"])(
       trigger: '{"type":"manual"}',
       startStepId: "step",
       steps: [
-        { id: "step", type: "ACTION", payload: JSON.stringify({ type }), transitions: [null] },
+        {
+          id: "step",
+          type: "ACTION",
+          payload: JSON.stringify({
+            type: ["wrong_agent", "unmarked"].includes(type) ? "start_sidekick_discussion" : type,
+            agentMachineUserId: type === "wrong_agent" ? "other" : "agent",
+            markdownContent: type === "unmarked" ? "chat" : "[suggest-reply] investigate",
+          }),
+          transitions: [null],
+        },
       ],
     });
     const client = createPlainClient({
@@ -353,10 +362,12 @@ it.each(["add_note", "send_message"])(
         return Response.json({ data: { triggerWorkflow: { error: null } } });
       },
     });
-    if (kind === "add_note") await client.triggerWorkflow("t", "wf");
-    else await assert.rejects(client.triggerWorkflow("t", "wf"), /not_internal_note/u);
+    if (["add_note", "start_sidekick_discussion"].includes(kind))
+      await client.triggerWorkflow("t", "wf", "agent");
+    else await assert.rejects(client.triggerWorkflow("t", "wf", "agent"), /not_internal_draft/u);
     const expected: unknown[] = [{ id: "wf" }, { id: "wf", revision: "live" }];
-    if (kind === "add_note") expected.push({ input: { threadId: "t", workflowId: "wf" } });
+    if (["add_note", "start_sidekick_discussion"].includes(kind))
+      expected.push({ input: { threadId: "t", workflowId: "wf" } });
     assert.deepEqual(ops, expected);
   },
 );

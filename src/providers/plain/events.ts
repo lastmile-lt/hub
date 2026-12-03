@@ -64,6 +64,7 @@ export const PlainEventSchema = z.object({
   agentId: id,
   eventId: id,
   noteId: id.optional(),
+  discussionMessageId: id.optional(),
   deliveryId: id,
   source: z.enum(["plain.discussion", "plain.note", "plain.stop"]),
   conversationKey: id,
@@ -98,6 +99,7 @@ export function normalizePlainEvent(
     return {
       ...common,
       source: "plain.discussion",
+      discussionMessageId: p.message.id,
       deliveryId: JSON.stringify(["plain", workspaceId, agentId, "message", p.message.id]),
       conversationKey: key(workspaceId, agentId, "discussion", p.discussion.id),
       timestamp: p.message.createdAt,

@@ -9,7 +9,7 @@ import {
   createPlainProvider,
   createPlainReplyExecutor,
   plainReplyTool,
-  routePlainDraftNotes,
+  routePlainDraftInvestigations,
 } from "./provider.js";
 import { createPlainWebhookSource } from "./webhook.js";
 
@@ -75,6 +75,10 @@ export async function createPlainRegistration(options: {
   // API operation as well as webhook intake until the configured identity is verified.
   const verifiedClient: PlainClient = {
     identity: () => client.identity(),
+    discussionOrigin: (id) => {
+      requireVerified();
+      return client.discussionOrigin(id);
+    },
     sourceWorkflow: (...args) => {
       requireVerified();
       return client.sourceWorkflow(...args);
@@ -134,7 +138,7 @@ export async function createPlainRegistration(options: {
           if (identity.workspaceId !== binding.workspaceId || identity.agentId !== binding.agentId)
             throw new Error("plain_api_identity_mismatch");
           if (!running) return;
-          await source.start(routePlainDraftNotes(replyOptions, handler));
+          await source.start(routePlainDraftInvestigations(replyOptions, handler));
           verified = running;
         } catch {
           // Do not log upstream error bodies, which may contain sensitive data.

@@ -84,6 +84,7 @@ export function createPlainProvider(
         (trigger) => trigger.on === event.source,
       );
       if (candidates.length === 0) return "no_trigger_for_source";
+      await bindDiscussionCustomer(options.client, event);
       const matches: TriggerProviderMatch<Context, Output>[] = [];
       for (const trigger of candidates) {
         const filters = trigger.filters;
@@ -129,6 +130,8 @@ export function createPlainProvider(
         event.discussionId === null ? null : await options.client.discussion(event.discussionId);
       if (discussion !== null) assertCurrentDiscussion(discussion, event);
       const thread = event.threadId === null ? null : await options.client.thread(event.threadId);
+      if (event.customerId && thread?.customer.id !== event.customerId)
+        throw new Error("plain_thread_customer_mismatch");
       const cutoff = Date.parse(event.timestamp);
       let shortened = false;
       if (discussion !== null)
@@ -286,6 +289,52 @@ type ReplyOptions = Pick<PlainProviderOptions, "database" | "client" | "binding"
 interface DraftDelivery {
   includeBody: boolean;
   notice?: string;
+  includeDraftInNote?: boolean;
+}
+
+function requestsDraft(event: PlainEvent) {
+  return event.text.trimStart().startsWith("[suggest-reply]");
+}
+async function discussionDraftOrigin(client: PlainClient, event: PlainEvent) {
+  if (!event.discussionId || !event.discussionMessageId || !event.threadId) return null;
+  const origin = await client.discussionOrigin(event.discussionId);
+  const first = origin?.messages.edges[0]?.node;
+  if (
+    !origin ||
+    !isCurrentDiscussion(origin, event) ||
+    origin.thread?.id !== event.threadId ||
+    first?.id !== event.discussionMessageId ||
+    first.createdBy.__typename !== "SystemActor"
+  )
+    return null;
+  return {
+    customerId: origin.thread.customer.id,
+    workflowId: first.createdBy.workflow?.id ?? origin.createdBy.workflow?.id ?? null,
+  };
+}
+async function bindDiscussionCustomer(client: PlainClient, event: PlainEvent) {
+  if (event.source === "plain.discussion" && event.threadId && requestsDraft(event)) {
+    const origin = await discussionDraftOrigin(client, event);
+    event.customerId = origin?.customerId ?? null;
+  }
+}
+async function verifyDraftDiscussion(client: PlainClient, event: PlainEvent) {
+  if (
+    event.source === "plain.discussion" &&
+    (await discussionDraftOrigin(client, event))?.customerId !== event.customerId
+  )
+    throw new Error("plain_discussion_unavailable");
+}
+async function draftWorkflow(client: PlainClient, event: PlainEvent) {
+  if (event.source === "plain.discussion") {
+    const origin = await discussionDraftOrigin(client, event);
+    return origin && (!event.customerId || origin.customerId === event.customerId)
+      ? origin.workflowId
+      : null;
+  }
+  return event.threadId && event.customerId && event.noteId
+    ? client.sourceWorkflow(event.threadId, event.customerId, event.noteId)
+    : null;
 }
 
 async function activeDraftCutoff(options: ReplyOptions, event: PlainEvent): Promise<number> {
@@ -299,21 +348,15 @@ async function activeDraftCutoff(options: ReplyOptions, event: PlainEvent): Prom
     if (
       other.workspaceId !== binding.workspaceId ||
       other.agentId !== binding.agentId ||
-      other.source !== "plain.note" ||
       other.threadId !== event.threadId ||
-      other.customerId !== event.customerId ||
+      (event.customerId !== null && other.customerId !== event.customerId) ||
       !other.threadId ||
       !other.customerId ||
-      !other.noteId ||
-      !other.text.trimStart().startsWith("[suggest-reply]")
+      !requestsDraft(other)
     )
       continue;
     const timestamp = Date.parse(other.timestamp);
-    if (
-      timestamp > cutoff &&
-      (await client.sourceWorkflow(other.threadId, other.customerId, other.noteId)) ===
-        draftWorkflowId
-    )
+    if (timestamp > cutoff && (await draftWorkflow(client, other)) === draftWorkflowId)
       cutoff = timestamp;
   }
   return cutoff;
@@ -321,22 +364,16 @@ async function activeDraftCutoff(options: ReplyOptions, event: PlainEvent): Prom
 
 // A native Plain clarification workflow can start at the same time as our correction
 // rerun. Serialize the check AND workflow-engine admission across webhook workers.
-export function routePlainDraftNotes(
+export function routePlainDraftInvestigations(
   options: ReplyOptions,
   handler: TriggerHandler,
 ): TriggerHandler {
   return async (delivery) => {
     const workflowId = options.draftWorkflowId;
-    if (!workflowId || delivery.source !== "plain.note") return handler(delivery);
+    if (!workflowId || delivery.source === "plain.stop") return handler(delivery);
     const event = PlainEventSchema.parse(delivery.payload);
-    const { threadId, customerId, noteId } = event;
-    if (
-      !threadId ||
-      !customerId ||
-      !noteId ||
-      !event.text.trimStart().startsWith("[suggest-reply]")
-    )
-      return handler(delivery);
+    const { threadId } = event;
+    if (!threadId || !requestsDraft(event)) return handler(delivery);
     const lock = JSON.stringify([
       "plain-draft-admission",
       event.workspaceId,
@@ -350,10 +387,10 @@ export function routePlainDraftNotes(
         const latest = thread?.timelineEntries.edges[0]?.node;
         if (
           thread?.id === threadId &&
-          thread.customer.id === customerId &&
+          (!event.customerId || thread.customer.id === event.customerId) &&
           latest?.actor.__typename === "CustomerActor" &&
           Date.parse(latest.timestamp.iso8601) <= cutoff &&
-          (await options.client.sourceWorkflow(threadId, customerId, noteId)) === workflowId
+          (await draftWorkflow(options.client, event)) === workflowId
         )
           return;
       }
@@ -372,11 +409,10 @@ async function refreshAfterCorrection(
   const covered =
     "A newer customer message arrived. An investigation already covers it. The previous draft was discarded.";
   const workflowId = options.draftWorkflowId;
-  if (!workflowId || !event.noteId || !event.customerId) return manual;
+  if (!workflowId || !event.customerId) return manual;
   const { client } = options;
   try {
-    if ((await client.sourceWorkflow(threadId, event.customerId, event.noteId)) !== workflowId)
-      return manual;
+    if ((await draftWorkflow(client, event)) !== workflowId) return manual;
     // Looking up provenance may span several pages. Reconcile against the current thread
     // before scheduling work; a teammate may already have answered in the meantime.
     const { thread, generatedReplies } = await client.draftState(threadId);
@@ -404,7 +440,7 @@ async function refreshAfterCorrection(
   }
   await assertNotStopped(options, event);
   try {
-    await client.triggerWorkflow(threadId, workflowId);
+    await client.triggerWorkflow(threadId, workflowId, event.agentId);
     return "A newer customer message arrived. The previous draft was discarded and a fresh investigation was requested.";
   } catch {
     // The remote mutation has no idempotency key and may already have succeeded.
@@ -420,6 +456,7 @@ async function prepareDraftDelivery(
 ): Promise<DraftDelivery> {
   const lock = JSON.stringify(["plain-draft", event.workspaceId, event.agentId, threadId]);
   return options.database.withAdvisoryLock(lock, async () => {
+    await verifyDraftDiscussion(options.client, event);
     const state = await options.client.draftState(threadId);
     const thread = state.thread;
     if (!thread || thread.id !== threadId || thread.customer.id !== event.customerId)
@@ -466,6 +503,7 @@ async function prepareDraftDelivery(
     )
       return {
         includeBody: true,
+        includeDraftInNote: true,
         notice: "The composer already has this agent’s suggestion for this customer message.",
       };
     await assertNotStopped(options, event);
@@ -475,6 +513,7 @@ async function prepareDraftDelivery(
     } catch {
       return {
         includeBody: true,
+        includeDraftInNote: true,
         notice:
           "Could not confirm the composer suggestion. Check Plain access to create generated replies. The draft is below.",
       };
@@ -500,7 +539,11 @@ async function checkedDraftDelivery(
   } catch (error) {
     if (
       error instanceof Error &&
-      ["stopped_by_user", "plain_thread_customer_mismatch"].includes(error.message)
+      [
+        "stopped_by_user",
+        "plain_thread_customer_mismatch",
+        "plain_discussion_unavailable",
+      ].includes(error.message)
     )
       throw error;
     return {
@@ -522,7 +565,7 @@ export const plainReplyTool: OutputToolDefinition = {
       customerDraft: {
         type: "object",
         description:
-          "Only for an internal note requesting [suggest-reply]. Give the customer message timeline ID and exact customer-facing draft (combined note and draft: 9,800 characters maximum). Hub appends that text to the internal note and offers it for human review. Put the investigation and optional draft heading in content.",
+          "For a note or the opening message of a workflow-started thread discussion requesting [suggest-reply]. Give the customer message timeline ID and exact customer-facing draft (combined note and draft: 9,800 characters maximum). Hub offers the draft for human review. For a discussion, put only the findings in content for the thread note. For a note mention Hub also appends the draft to the note.",
         properties: {
           timelineEntryId: { type: "string", minLength: 1 },
           markdown: { type: "string", minLength: 1, maxLength: 5000 },
@@ -545,39 +588,39 @@ export function createPlainReplyExecutor(options: ReplyOptions): OutputExecutor 
       .strict()
       .parse(input.args);
     const context = outputSchema.parse(input.outputContext);
-    if (
-      context.organizationId !== options.binding.organizationId ||
-      context.projectId !== options.binding.projectId ||
-      context.event.workspaceId !== options.binding.workspaceId ||
-      context.event.agentId !== options.binding.agentId
-    )
-      throw new Error("plain_reply_binding_mismatch");
-    if (
-      await options.database.isPlainTurnStopped({
-        ...options.binding,
-        conversationKey: context.event.conversationKey,
-        timestamp: context.event.timestamp,
-      })
-    )
-      throw new Error("stopped_by_user");
+    await assertReplyBinding(options, context);
     const event = context.event;
-    const optedIn =
-      event.source === "plain.note" && event.text.trimStart().startsWith("[suggest-reply]");
-    if (customerDraft === undefined && !(optedIn && options.draftWorkflowId))
+    const discussionDraft =
+      event.source === "plain.discussion" && !!event.discussionId && !!event.customerId;
+    const optedIn = requestsDraft(event) && (event.source === "plain.note" || discussionDraft);
+    if (customerDraft === undefined && !(optedIn && (discussionDraft || options.draftWorkflowId)))
       return deliver(options, event, content);
     if (!optedIn || !event.threadId || !event.customerId)
-      throw new Error("plain_draft_requires_opted_in_note");
+      throw new Error("plain_draft_requires_opted_in_thread");
     const body = customerDraft ? `${content}\n\n${customerDraft.markdown}` : content;
     if (customerDraft && body.length > 9800)
       throw new Error("plain_combined_note_and_draft_exceeds_9800");
     const result = await checkedDraftDelivery(options, event, event.threadId, customerDraft);
-    const note = [result.notice, result.includeBody ? body : undefined]
+    const findings = discussionDraft && !result.includeDraftInNote ? content : body;
+    const note = [result.notice, result.includeBody ? findings : undefined]
       .filter(Boolean)
       .join("\n\n");
     if (!result.includeBody) return deliver(options, event, note);
+    await verifyDraftDiscussion(options.client, event);
     await assertNotStopped(options, event);
     await options.client.createNote(event.threadId, event.customerId, note);
   };
+}
+
+async function assertReplyBinding(options: ReplyOptions, context: Output) {
+  if (
+    context.organizationId !== options.binding.organizationId ||
+    context.projectId !== options.binding.projectId ||
+    context.event.workspaceId !== options.binding.workspaceId ||
+    context.event.agentId !== options.binding.agentId
+  )
+    throw new Error("plain_reply_binding_mismatch");
+  await assertNotStopped(options, context.event);
 }
 
 async function assertNotStopped(
@@ -637,7 +680,10 @@ function matchesPlainFilters(event: PlainEvent, filters: CompiledTrigger["filter
   return filters.contains === undefined || event.text.includes(filters.contains);
 }
 
-function isCurrentDiscussion(discussion: PlainDiscussion, event: PlainEvent): boolean {
+function isCurrentDiscussion(
+  discussion: Pick<PlainDiscussion, "id" | "agent" | "status" | "threadId" | "type">,
+  event: PlainEvent,
+): boolean {
   return (
     discussion.id === event.discussionId &&
     discussion.agent?.id === event.agentId &&

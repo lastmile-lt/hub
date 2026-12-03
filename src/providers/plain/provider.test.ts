@@ -3,7 +3,11 @@ import { DurableWorkflowEngine } from "../../workflows/engine.js";
 import assert from "node:assert/strict";
 import { describe, it } from "vitest";
 import { isAcceptedTriggerProviderMatch } from "../../triggers/index.js";
-import { createPlainProvider, createPlainReplyExecutor, routePlainDraftNotes } from "./provider.js";
+import {
+  createPlainProvider,
+  createPlainReplyExecutor,
+  routePlainDraftInvestigations,
+} from "./provider.js";
 import { fixture } from "./test-utils.js";
 import type { PlainAccountMapping } from "./config.js";
 import type { PlainThread } from "./client.js";
@@ -78,8 +82,11 @@ describe("Plain internal investigations", () => {
     });
     assert.deepEqual(f.calls, [["note", "t_example", "c_example", "Findings"]]);
   });
-  async function draftFixture(draftWorkflowId?: string) {
-    const f = await fixture("plain.note");
+  async function draftFixture(
+    draftWorkflowId?: string,
+    source: "plain.discussion" | "plain.note" = "plain.note",
+  ) {
+    const f = await fixture(source);
     const event = {
       ...f.event,
       source: "plain.note" as const,
@@ -125,6 +132,107 @@ describe("Plain internal investigations", () => {
     return { f, event, draft, message, thread, execute };
   }
 
+  async function workflowDiscussionFixture() {
+    const {
+      f,
+      event: note,
+      draft,
+      thread,
+      message,
+    } = await draftFixture("wf_shared", "plain.discussion");
+    const inbound = { ...f.event, threadId: note.threadId, text: note.text };
+    const actor = { __typename: "SystemActor", workflow: { id: "wf_shared" } };
+    const first = { id: inbound.discussionMessageId!, createdBy: actor };
+    const origin = {
+      id: inbound.discussionId!,
+      type: "AGENT_SESSION",
+      status: "OPEN",
+      agent: { id: f.binding.agentId },
+      threadId: thread.id,
+      thread,
+      createdBy: actor,
+      messages: { edges: [{ node: first }] },
+    };
+    f.client.discussionOrigin = async () => origin;
+    const discussion = f.client.discussion.bind(f.client);
+    f.client.discussion = async (id) => ({ ...(await discussion(id)), threadId: thread.id });
+    const provider = createPlainProvider({
+      ...f,
+      configurationStoreForProject: () => f.store,
+      connectionsForProject: () => {
+        throw new Error("unused");
+      },
+    });
+    const match = async () => {
+      const matches = await provider.match({ ...f.external, payload: inbound });
+      assert.ok(typeof matches !== "string" && isAcceptedTriggerProviderMatch(matches[0]));
+      return matches[0].outputContext;
+    };
+    const reply = createPlainReplyExecutor({ ...f, draftWorkflowId: "wf_shared" });
+    const execute = async (withDraft = true, context?: Awaited<ReturnType<typeof match>>) =>
+      reply({
+        agentExecutionId: "execution",
+        toolType: "plain.reply",
+        outputContext: context ?? (await match()),
+        args: { content: "Internal findings", ...(withDraft ? { customerDraft: draft } : {}) },
+      });
+    return { f, inbound, first, origin, message, draft, match, execute };
+  }
+
+  it("publishes one findings note and an editable suggestion from a workflow discussion", async () => {
+    const { f, draft, execute } = await workflowDiscussionFixture();
+    await execute();
+    assert.deepEqual(f.calls, [
+      ["suggestion", "t_example", "entry", draft.markdown],
+      ["note", "t_example", "c_example", "Internal findings"],
+    ]);
+  });
+  it("keeps a revised draft in the note when the composer already has a suggestion", async () => {
+    const { f, draft, execute } = await workflowDiscussionFixture();
+    await execute();
+    draft.markdown = "Revised wording";
+    await execute();
+    assert.equal(f.calls.filter(([kind]) => kind === "suggestion").length, 1);
+    assert.ok(String(f.calls.at(-1)?.[3]).endsWith(draft.markdown));
+  });
+  it("posts a blocked workflow investigation as just the findings note", async () => {
+    const { f, execute } = await workflowDiscussionFixture();
+    await execute(false);
+    assert.deepEqual(f.calls, [["note", "t_example", "c_example", "Internal findings"]]);
+  });
+  it("retains the draft in the findings note when composer delivery is uncertain", async () => {
+    const { f, draft, execute } = await workflowDiscussionFixture();
+    f.client.addGeneratedReply = async () => {
+      throw new Error("unavailable");
+    };
+    await execute();
+    assert.equal(f.calls.length, 1);
+    assert.ok(String(f.calls[0]?.[3]).endsWith(draft.markdown));
+  });
+  it("keeps a follow-up with the same marker inside the discussion", async () => {
+    const { f, inbound, execute } = await workflowDiscussionFixture();
+    inbound.discussionMessageId = "follow-up";
+    await execute(false);
+    await assert.rejects(execute(), /plain_draft_requires_opted_in/u);
+    assert.deepEqual(f.calls, [["discussion", "d_one", "Internal findings"]]);
+  });
+  it("rejects output if the workflow discussion has been reassigned", async () => {
+    const { f, origin, match, execute } = await workflowDiscussionFixture();
+    const context = await match();
+    origin.agent.id = "other";
+    await assert.rejects(execute(true, context), /plain_discussion_unavailable/u);
+    assert.deepEqual(f.calls, []);
+  });
+  it("reruns the originating workflow on a correction and keeps the stale status in the discussion", async () => {
+    const { f, message, execute } = await workflowDiscussionFixture();
+    message.id = "latest";
+    message.timestamp.iso8601 = "2026-10-22T10:01:00Z";
+    f.client.workflowCoversMessage = async () => false;
+    await execute();
+    assert.deepEqual(f.calls[0], ["rerun", "t_example", "wf_shared", "mu_example"]);
+    assert.equal(f.calls[1]?.[0], "discussion");
+    assert.equal(f.calls.length, 2);
+  });
   it("uses the same workflow-written draft in the private note and composer, once per message", async () => {
     const { f, draft, execute } = await draftFixture();
     await Promise.all([execute(), execute()]);
@@ -206,7 +314,7 @@ describe("Plain internal investigations", () => {
     await Promise.all([execute(), execute(false)]);
     assert.deepEqual(
       f.calls.filter(([kind]) => kind !== "note"),
-      [["rerun", "t_example", "wf_shared"]],
+      [["rerun", "t_example", "wf_shared", "mu_example"]],
     );
     for (const note of f.calls.filter(([kind]) => kind === "note")) {
       assert.ok(!String(note[3]).includes(draft.markdown));
@@ -328,9 +436,12 @@ describe("Plain internal investigations", () => {
       entitlements: null,
       providers: [provider],
     });
-    const route = routePlainDraftNotes({ ...f, draftWorkflowId: "wf_shared" }, async (e) => {
-      await engine.enqueue(e);
-    });
+    const route = routePlainDraftInvestigations(
+      { ...f, draftWorkflowId: "wf_shared" },
+      async (e) => {
+        await engine.enqueue(e);
+      },
+    );
     const send = async (id: string) => {
       const note = {
         ...event,
@@ -380,7 +491,7 @@ describe("Plain internal investigations", () => {
     thread.customer.id = "somebody-else";
     await assert.rejects(execute(), /plain_thread_customer_mismatch/u);
     event.text = "Investigate";
-    await assert.rejects(execute(), /plain_draft_requires_opted_in_note/u);
+    await assert.rejects(execute(), /plain_draft_requires_opted_in_thread/u);
     assert.deepEqual(f.calls, []);
   });
   it("persists stop-before-start suppression and rejects late output while allowing a later turn", async () => {

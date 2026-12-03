@@ -81,6 +81,9 @@ export async function fixture(source: "plain.note" | "plain.discussion" = "plain
         timelineEntries: { edges: [], pageInfo: { hasPreviousPage: false } },
       };
     },
+    async discussionOrigin() {
+      return null;
+    },
     async sourceWorkflow() {
       return null;
     },

@@ -129,11 +129,18 @@ Future customer-facing support should use a separate agent identity and explicit
 
 ## Optional composer suggestions and follow-up drafts
 
-Use a Plain **Add note** action with a real agent mention. Start the note with
+For a quiet timeline, use **Start Agent discussion**, select the connected agent, and start the first
+message with `[suggest-reply]`. Put the full investigation instructions in this message. Hub
+verifies the opening system message, agent and linked thread, then posts the findings in one
+internal thread note and offers the customer wording in the composer. If the composer write
+fails or the same message already has a suggestion from this agent, the note includes the current draft. Ordinary discussion messages and teammate
+follow-ups continue in the discussion. Standalone discussions have no thread to publish to.
+
+Alternatively use **Add note** with a real agent mention. Start the note with
 `[suggest-reply]` (the mention may precede it). Give the pilot key
 `generatedReply:read` and `generatedReply:create`. Write the investigation and drafting
 instructions in that action, including the customer language, wording, and when a draft is useful.
-A single `hub.reply` call accepts:
+For a marked workflow discussion, Hub supplies the bound customer ID in `plain.customerId` for the opening turn. Subsequent chat turns have no bound customer ID. Use a single `hub.reply` call:
 
 ```json
 {
@@ -145,7 +152,7 @@ A single `hub.reply` call accepts:
 }
 ```
 
-Hub appends the draft to the private note and offers the same Markdown as a Plain suggested
+For a note mention Hub appends the draft to the private note and offers the same Markdown as a Plain suggested
 reply. A teammate chooses the suggestion, edits it, and sends it. A blocked investigation,
 an internal discussion, or a request that already has an answer uses just `content`.
 When the note was requested, the target message must already have existed. Hub checks the
@@ -155,7 +162,7 @@ includes the reason. Hub withholds the obsolete findings and draft when the thre
 or freshness cannot be checked. If adding a suggestion fails after the freshness check, the
 verified-at-check-time draft remains available in the private note.
 
-To share wording across initial and follow-up investigations, put the Add note step in one
+To share wording across initial and follow-up investigations, put your chosen action in one
 manual Plain workflow. Invoke that workflow from the existing Thread created workflow and from
 a Message added workflow. In the latter, require the latest message actor to be a customer, at
 least two customer messages and at least one teammate message. Use an AI condition to check
@@ -163,14 +170,13 @@ that support publicly asked for missing information, the latest reply supplies m
 information, and the request remains unresolved. A question appearing only in an internal
 draft, an acknowledgement, or an already answered request should end the workflow. Keep the
 follow-up workflow unpublished until the shared action and Hub connector have been tested.
-These workflows use the existing note-mention webhook.
+Both paths use the existing discussion-message or note-mention webhook. Enable one automatic launcher per event to avoid investigating the same thread twice.
 
 ### Customer corrections during an investigation
 
-Set `PLAIN_HUB_DRAFT_WORKFLOW_ID` to the ID of the shared published manual **Add note** workflow
+Set `PLAIN_HUB_DRAFT_WORKFLOW_ID` to the ID of the shared published manual workflow
 in Plain. Give the pilot key `workflowRule:read` and `workflowRule:trigger`. Keep that workflow
-dedicated to the internal agent mention. Hub checks the published definition for a single
-manual Add note action before triggering it. Disabling the optional setting stops automatic reruns.
+dedicated to the investigation. Hub verifies a single Add note action or a single Start Agent discussion action addressed to its own agent with the draft marker. Disabling the optional setting stops automatic reruns.
 The workflow owns the wording of both investigations.
 
 At delivery, a newer inbound customer message makes the old result obsolete. Hub suppresses
@@ -179,8 +185,7 @@ Because a new message can materially change the answer, this check treats any ne
 message as a possible correction. It runs only while finishing an investigation, independently
 of the narrower Message added workflow used for later clarifications.
 
-Hub binds the rerun to the original unedited workflow note and the same customer and thread.
+Hub binds the rerun to the original unedited workflow note or the originating workflow discussion’s opening message, and the same customer and thread.
 Under a per-thread lock it checks for a covering Hub run, a queued or recent execution of the
-same workflow in Plain, or an existing suggestion for the latest message. The fresh workflow
-note takes the normal webhook path. If provenance, access or delivery is uncertain, the agent
+same workflow in Plain, or an existing suggestion for the latest message. The fresh workflow action takes the normal webhook path. If provenance, access or delivery is uncertain, the agent
 leaves support a status note and avoids blindly retrying a non-idempotent remote request.
