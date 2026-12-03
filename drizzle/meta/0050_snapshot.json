@@ -1,6 +1,6 @@
 {
-  "id": "e50e691d-edee-411b-8f16-387191274308",
-  "prevId": "50b36f63-f349-4883-929a-25ab206a4cce",
+  "id": "aa2a6e5b-a109-4aae-891a-2ad4d2991ddb",
+  "prevId": "bc467c07-9429-446d-8161-3d59b0a32c79",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -2051,6 +2051,121 @@
       },
       "isRLSEnabled": false
     },
+    "public.github_installation_syncs": {
+      "name": "github_installation_syncs",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "kind": {
+          "name": "kind",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "provider_application_id": {
+          "name": "provider_application_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "installation_id": {
+          "name": "installation_id",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "connection_id": {
+          "name": "connection_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "delivery_id": {
+          "name": "delivery_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "signature_hash": {
+          "name": "signature_hash",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "source": {
+          "name": "source",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "payload": {
+          "name": "payload",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "received_at": {
+          "name": "received_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "retry_at": {
+          "name": "retry_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "github_installation_syncs_pending_idx": {
+          "name": "github_installation_syncs_pending_idx",
+          "columns": [
+            {
+              "expression": "retry_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"github_installation_syncs\".\"retry_at\" is not null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "github_installation_syncs_delivery_id_unique": {
+          "name": "github_installation_syncs_delivery_id_unique",
+          "nullsNotDistinct": false,
+          "columns": ["delivery_id"]
+        },
+        "github_installation_syncs_signature_hash_unique": {
+          "name": "github_installation_syncs_signature_hash_unique",
+          "nullsNotDistinct": false,
+          "columns": ["signature_hash"]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {
+        "github_installation_syncs_evidence_check": {
+          "name": "github_installation_syncs_evidence_check",
+          "value": "(\n    \"github_installation_syncs\".\"kind\" = 'webhook' AND \"github_installation_syncs\".\"provider_application_id\" IS NOT NULL AND \"github_installation_syncs\".\"delivery_id\" IS NOT NULL AND \"github_installation_syncs\".\"signature_hash\" IS NOT NULL\n    AND \"github_installation_syncs\".\"source\" IS NOT NULL AND \"github_installation_syncs\".\"source\" IN ('github.installation', 'github.installation_repositories') AND \"github_installation_syncs\".\"payload\" IS NOT NULL\n  ) OR (\n    \"github_installation_syncs\".\"kind\" = 'reconcile' AND \"github_installation_syncs\".\"connection_id\" IS NOT NULL AND \"github_installation_syncs\".\"delivery_id\" IS NULL\n    AND \"github_installation_syncs\".\"signature_hash\" IS NULL AND \"github_installation_syncs\".\"source\" IS NULL AND \"github_installation_syncs\".\"payload\" IS NULL\n  )"
+        }
+      },
+      "isRLSEnabled": false
+    },
     "public.github_repositories": {
       "name": "github_repositories",
       "schema": "",
@@ -2558,115 +2673,6 @@
       },
       "policies": {},
       "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.linear_trigger_controls": {
-      "name": "linear_trigger_controls",
-      "schema": "",
-      "columns": {
-        "organization_id": {
-          "name": "organization_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "project_id": {
-          "name": "project_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "kind": {
-          "name": "kind",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "external_id": {
-          "name": "external_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "suppression_reason": {
-          "name": "suppression_reason",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "suppression_occurred_at": {
-          "name": "suppression_occurred_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "source_provider_event_receipt_id": {
-          "name": "source_provider_event_receipt_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "updated_at": {
-          "name": "updated_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "linear_trigger_controls_receipt_idx": {
-          "name": "linear_trigger_controls_receipt_idx",
-          "columns": [
-            {
-              "expression": "source_provider_event_receipt_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "linear_trigger_controls_project_organization_fk": {
-          "name": "linear_trigger_controls_project_organization_fk",
-          "tableFrom": "linear_trigger_controls",
-          "tableTo": "projects",
-          "columnsFrom": ["project_id", "organization_id"],
-          "columnsTo": ["id", "organization_id"],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {
-        "linear_trigger_controls_project_id_kind_external_id_pk": {
-          "name": "linear_trigger_controls_project_id_kind_external_id_pk",
-          "columns": ["project_id", "kind", "external_id"]
-        }
-      },
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {
-        "linear_trigger_controls_kind_check": {
-          "name": "linear_trigger_controls_kind_check",
-          "value": "\"linear_trigger_controls\".\"kind\" in ('comment', 'agent_session')"
-        },
-        "linear_trigger_controls_suppression_check": {
-          "name": "linear_trigger_controls_suppression_check",
-          "value": "(\"linear_trigger_controls\".\"suppression_reason\" is null and \"linear_trigger_controls\".\"suppression_occurred_at\" is null and \"linear_trigger_controls\".\"source_provider_event_receipt_id\" is null)\n        or (\"linear_trigger_controls\".\"kind\" = 'comment' and \"linear_trigger_controls\".\"suppression_reason\" = 'superseded_by_agent_session' and \"linear_trigger_controls\".\"suppression_occurred_at\" is not null and \"linear_trigger_controls\".\"source_provider_event_receipt_id\" is not null)\n        or (\"linear_trigger_controls\".\"kind\" = 'agent_session' and \"linear_trigger_controls\".\"suppression_reason\" = 'stopped_by_user' and \"linear_trigger_controls\".\"suppression_occurred_at\" is not null and \"linear_trigger_controls\".\"source_provider_event_receipt_id\" is not null)"
-        }
-      },
       "isRLSEnabled": false
     },
     "public.machines": {
@@ -3279,6 +3285,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "installation_choices": {
+          "name": "installation_choices",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
         "configuration_version": {
           "name": "configuration_version",
           "type": "integer",
@@ -3398,11 +3410,11 @@
         },
         "organization_connection_attempts_phase_check": {
           "name": "organization_connection_attempts_phase_check",
-          "value": "\"organization_connection_attempts\".\"phase\" in ('github_setup', 'github_user_authorization', 'discord_authorization', 'slack_authorization', 'linear_authorization')"
+          "value": "\"organization_connection_attempts\".\"phase\" in ('github_setup', 'github_user_authorization', 'github_selection', 'discord_authorization', 'slack_authorization', 'linear_authorization')"
         },
         "organization_connection_attempts_shape_check": {
           "name": "organization_connection_attempts_shape_check",
-          "value": "(\"organization_connection_attempts\".\"phase\" = 'github_setup' and \"organization_connection_attempts\".\"provider\" = 'github' and \"organization_connection_attempts\".\"candidate_external_id\" is null and \"organization_connection_attempts\".\"pkce_verifier\" is null)\n        or (\"organization_connection_attempts\".\"phase\" = 'github_user_authorization' and \"organization_connection_attempts\".\"provider\" = 'github' and \"organization_connection_attempts\".\"candidate_external_id\" is not null and (\"organization_connection_attempts\".\"pkce_verifier\" is not null or \"organization_connection_attempts\".\"consumed_at\" is not null))\n        or (\"organization_connection_attempts\".\"phase\" = 'discord_authorization' and \"organization_connection_attempts\".\"provider\" = 'discord' and \"organization_connection_attempts\".\"candidate_external_id\" is null and \"organization_connection_attempts\".\"pkce_verifier\" is null)\n        or (\"organization_connection_attempts\".\"phase\" = 'slack_authorization' and \"organization_connection_attempts\".\"provider\" = 'slack' and \"organization_connection_attempts\".\"candidate_external_id\" is null and \"organization_connection_attempts\".\"pkce_verifier\" is null)\n        or (\"organization_connection_attempts\".\"phase\" = 'linear_authorization' and \"organization_connection_attempts\".\"provider\" = 'linear' and \"organization_connection_attempts\".\"candidate_external_id\" is null and \"organization_connection_attempts\".\"pkce_verifier\" is null)"
+          "value": "(\"organization_connection_attempts\".\"phase\" = 'github_setup' and \"organization_connection_attempts\".\"provider\" = 'github' and \"organization_connection_attempts\".\"candidate_external_id\" is null and \"organization_connection_attempts\".\"pkce_verifier\" is null and \"organization_connection_attempts\".\"installation_choices\" is null)\n        or (\"organization_connection_attempts\".\"phase\" = 'github_user_authorization' and \"organization_connection_attempts\".\"provider\" = 'github' and (\"organization_connection_attempts\".\"pkce_verifier\" is not null or \"organization_connection_attempts\".\"consumed_at\" is not null) and \"organization_connection_attempts\".\"installation_choices\" is null)\n        or (\"organization_connection_attempts\".\"phase\" = 'github_selection' and \"organization_connection_attempts\".\"provider\" = 'github' and \"organization_connection_attempts\".\"candidate_external_id\" is null and \"organization_connection_attempts\".\"pkce_verifier\" is null and \"organization_connection_attempts\".\"installation_choices\" is not null)\n        or (\"organization_connection_attempts\".\"phase\" = 'discord_authorization' and \"organization_connection_attempts\".\"provider\" = 'discord' and \"organization_connection_attempts\".\"candidate_external_id\" is null and \"organization_connection_attempts\".\"pkce_verifier\" is null and \"organization_connection_attempts\".\"installation_choices\" is null)\n        or (\"organization_connection_attempts\".\"phase\" = 'slack_authorization' and \"organization_connection_attempts\".\"provider\" = 'slack' and \"organization_connection_attempts\".\"candidate_external_id\" is null and \"organization_connection_attempts\".\"pkce_verifier\" is null and \"organization_connection_attempts\".\"installation_choices\" is null)\n        or (\"organization_connection_attempts\".\"phase\" = 'linear_authorization' and \"organization_connection_attempts\".\"provider\" = 'linear' and \"organization_connection_attempts\".\"candidate_external_id\" is null and \"organization_connection_attempts\".\"pkce_verifier\" is null and \"organization_connection_attempts\".\"installation_choices\" is null)"
         }
       },
       "isRLSEnabled": false
@@ -4995,43 +5007,6 @@
           "type": "jsonb",
           "primaryKey": false,
           "notNull": false
-        },
-        "plain_processed_at": {
-          "name": "plain_processed_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "plain_attempts": {
-          "name": "plain_attempts",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 0
-        },
-        "plain_retry_at": {
-          "name": "plain_retry_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "linear_stop_confirmation_status": {
-          "name": "linear_stop_confirmation_status",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "linear_stop_confirmation_claim_id": {
-          "name": "linear_stop_confirmation_claim_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "linear_stop_confirmation_lease_expires_at": {
-          "name": "linear_stop_confirmation_lease_expires_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
         }
       },
       "indexes": {
@@ -5165,11 +5140,7 @@
       "checkConstraints": {
         "provider_event_receipts_provider_check": {
           "name": "provider_event_receipts_provider_check",
-          "value": "\"provider_event_receipts\".\"provider\" in ('github', 'slack', 'discord', 'linear', 'manual', 'schedule', 'plain')"
-        },
-        "provider_event_receipts_linear_stop_confirmation_check": {
-          "name": "provider_event_receipts_linear_stop_confirmation_check",
-          "value": "(\"provider_event_receipts\".\"linear_stop_confirmation_status\" is null and \"provider_event_receipts\".\"linear_stop_confirmation_claim_id\" is null and \"provider_event_receipts\".\"linear_stop_confirmation_lease_expires_at\" is null)\n        or (\"provider_event_receipts\".\"linear_stop_confirmation_status\" = 'pending' and \"provider_event_receipts\".\"linear_stop_confirmation_claim_id\" is not null and \"provider_event_receipts\".\"linear_stop_confirmation_lease_expires_at\" is not null)\n        or (\"provider_event_receipts\".\"linear_stop_confirmation_status\" = 'confirmed' and \"provider_event_receipts\".\"linear_stop_confirmation_claim_id\" is null and \"provider_event_receipts\".\"linear_stop_confirmation_lease_expires_at\" is null)"
+          "value": "\"provider_event_receipts\".\"provider\" in ('github', 'slack', 'discord', 'linear', 'manual', 'schedule')"
         }
       },
       "isRLSEnabled": false

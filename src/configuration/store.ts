@@ -33,9 +33,15 @@ export interface StoredProjectConfiguration {
   configuration: CompiledProjectConfiguration;
 }
 
+/** Where an agent will run: the daemon, and the directory whose provider catalog applies. */
+export interface AgentValidationTarget {
+  daemonId: string;
+  cwd: string;
+}
+
 export interface DaemonAgentConfigurationValidator {
   validateAgentConfiguration(
-    daemonId: string,
+    target: AgentValidationTarget,
     agent: import("../config/compiler.js").CompiledAgent,
   ): Promise<
     | { valid: true }
@@ -312,16 +318,9 @@ export function parseProjectConfiguration(
   const configuration = parseCompiledHubConfig(revision.normalizedConfiguration);
   // Migrate the newly introduced default at the authored-document boundary. Existing
   // execution launch intents remain untouched and finish with their original contract.
-  const adapter = z
-    .object({ kind: z.literal("organization_trigger_adapter") })
-    .safeParse(revision.sourceEvidence);
-  if (adapter.success) {
-    if (revision.rawYaml === null)
-      throw new Error("Trigger revision is missing its authored document");
-    // Preserved legacy workflows share the adapter but retain their original run policy.
-    const legacy = z.object({ legacy_multistep: z.object({}) }).safeParse(load(revision.rawYaml));
-    if (legacy.success) return toProjectConfiguration(configuration);
-    const policy = parseTriggerDocument(revision.rawYaml).run.continuation;
+  const document = triggerDocument(revision);
+  if (document !== undefined) {
+    const policy = document.run.continuation;
     return toProjectConfiguration({
       ...configuration,
       triggers: configuration.triggers.map((trigger) => ({
@@ -334,6 +333,28 @@ export function parseProjectConfiguration(
     });
   }
   return toProjectConfiguration(configuration);
+}
+
+/**
+ * The name the user gave the trigger a revision was compiled from. A trigger document compiles
+ * each of its events under an internal name that only the store uses. Undefined when the compiled
+ * trigger names are the authored ones: a project's own configuration, or a preserved legacy workflow.
+ */
+export function triggerDocumentName(revision: ProjectConfigurationRevisionRecord) {
+  return triggerDocument(revision)?.name;
+}
+
+function triggerDocument(revision: ProjectConfigurationRevisionRecord) {
+  const adapter = z
+    .object({ kind: z.literal("organization_trigger_adapter") })
+    .safeParse(revision.sourceEvidence);
+  if (!adapter.success) return undefined;
+  if (revision.rawYaml === null)
+    throw new Error("Trigger revision is missing its authored document");
+  // Preserved legacy workflows share the adapter but retain their original run policy.
+  const legacy = z.object({ legacy_multistep: z.object({}) }).safeParse(load(revision.rawYaml));
+  if (legacy.success) return undefined;
+  return parseTriggerDocument(revision.rawYaml);
 }
 
 function toProjectConfiguration(configuration: CompiledHubConfig): CompiledProjectConfiguration {
@@ -414,9 +435,11 @@ async function validateNamedAgents(
   validator: DaemonAgentConfigurationValidator | undefined,
 ): Promise<ConfigurationValidationErrors | undefined> {
   if (targets.length === 0) return undefined;
-  const daemonIdByEnvironment = new Map(
+  const targetByEnvironment = new Map(
     configuration.environments.flatMap((environment) =>
-      environment.kind === "daemon" ? [[environment.name, environment.daemonId] as const] : [],
+      environment.kind === "daemon"
+        ? [[environment.name, { daemonId: environment.daemonId, cwd: environment.cwd }] as const]
+        : [],
     ),
   );
   if (validator === undefined) {
@@ -433,10 +456,10 @@ async function validateNamedAgents(
   const validations: Array<Promise<readonly { path: (string | number)[]; message: string }[]>> = [];
   for (const { name, agent, environmentNames } of targets) {
     for (const environmentName of environmentNames) {
-      const daemonId = daemonIdByEnvironment.get(environmentName);
-      if (daemonId === undefined) continue;
+      const target = targetByEnvironment.get(environmentName);
+      if (target === undefined) continue;
       validations.push(
-        validator.validateAgentConfiguration(daemonId, agent).then(
+        validator.validateAgentConfiguration(target, agent).then(
           (result) =>
             result.valid
               ? []
@@ -763,7 +786,8 @@ async function resolveResource(
   }
   if (provider === "slack") {
     const connection = (await database.organizationConnectionUsage(organizationId)).slack.find(
-      ({ id, slug }) => slug === resource && allowedConnectionIds.has(id),
+      ({ id, slug, teamId }) =>
+        (teamId === resource || slug === resource) && allowedConnectionIds.has(id),
     );
     return connection === undefined
       ? undefined
@@ -777,7 +801,8 @@ async function resolveResource(
     return { connectionId: connections[0]!.id, resourceId: resource };
   }
   const connection = (await database.organizationConnectionUsage(organizationId)).discord.find(
-    ({ id, slug }) => slug === resource && allowedConnectionIds.has(id),
+    ({ id, slug, guildId }) =>
+      (guildId === resource || slug === resource) && allowedConnectionIds.has(id),
   );
   return connection === undefined
     ? undefined

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { withExecutionLink } from "../../agent-executions/reply-link.js";
 import type { OutputExecutor, OutputToolDefinition } from "../../execution-capabilities/outputs.js";
 import type { LinearApiClient } from "../../providers/linear/client.js";
 
@@ -89,7 +90,7 @@ export function createLinearReplyExecutor(options: { client: LinearApiClient }):
     await options.client.createComment({
       linearOrganizationId: context.linearOrganizationId,
       issueId: context.issueId,
-      body: commentBody(args),
+      body: withExecutionLink(commentBody(args), input.openInPaseoUrl),
       ...(typeof context.threadRootCommentId === "string"
         ? { parentId: context.threadRootCommentId }
         : {}),

@@ -1,4 +1,5 @@
 /* oxlint-disable typescript-eslint/no-unsafe-type-assertion -- dynamic remedy URLs are validated by their route owners */
+import { useSnapshotQuery } from "../../queries/index.js";
 import { Link } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
@@ -13,13 +14,13 @@ import { usageSnapshot } from "../../usage/functions.js";
 export function useOrganizationLimits(enabled = true): UsageLimitsView | undefined {
   const tenant = useRouteTenant();
   const load = useServerFn(usageSnapshot);
-  const query = useQuery({
+  const query = useSnapshotQuery({
     queryKey: ["usage", tenant.account.id, tenant.organization.id],
     queryFn: () => load({ data: { organizationSlug: tenant.organization.slug } }),
     enabled,
   });
 
-  return query.data?.status === "ok" ? query.data.data.limits : undefined;
+  return query.status === "success" ? query.data.limits : undefined;
 }
 
 export interface EntitlementRemedy {
@@ -46,11 +47,11 @@ export function useEntitlementRemedy(enabled = true): EntitlementRemedy {
   if (billing.data?.configured === true) {
     return {
       href: `${base}/billing?plans=true`,
-      clause: "See the plans available to this organization.",
+      clause: "See the plans available to this organization",
       action: "Upgrade",
     };
   }
-  return { href: `${base}/usage`, clause: "See the Usage page for its limits.", action: null };
+  return { href: `${base}/usage`, clause: "See the Usage page for its limits", action: null };
 }
 
 /**
@@ -95,7 +96,7 @@ export function LockedAction({
         id={reason}
         className="max-w-72 text-xs text-balance text-muted-foreground sm:text-right"
       >
-        {limit} {remedy.clause}
+        {limit} · {remedy.clause}
       </span>
     </span>
   );

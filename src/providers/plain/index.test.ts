@@ -13,7 +13,7 @@ import { discussionEvent, fixture } from "./test-utils.js";
 async function registrationFixture() {
   const f = await fixture();
   await enrollTestDaemon(f.database, f.binding.organizationId);
-  const trigger = await new OrganizationTriggerStore(
+  const { trigger } = await new OrganizationTriggerStore(
     f.database,
     f.binding.organizationId,
     acceptingAgentValidator(),
