@@ -1,4 +1,4 @@
-import { useQuery } from "@tanstack/react-query";
+import { useSnapshotQuery } from "../queries/index.js";
 import { useServerFn } from "@tanstack/react-start";
 import {
   DataCell,
@@ -21,23 +21,23 @@ import { overLimit } from "./limits.js";
 type Snapshot = Awaited<ReturnType<UsageDashboard["snapshot"]>>;
 
 const LIMITS_TITLE = "Limits";
-const LIMITS_DESCRIPTION = "What this organization is allowed, and how much is in use.";
+const LIMITS_DESCRIPTION = "What this organization is allowed and how much is in use";
 const HISTORY_TITLE = "History";
-const HISTORY_DESCRIPTION = "Every change to this organization's limits, most recent first.";
+const HISTORY_DESCRIPTION = "Changes to this organization's limits, most recent first";
 const LIMIT_COLUMNS: readonly DataColumn[] = [
-  { header: "Resource" },
+  { header: "Resource", fill: true },
   { header: "Limit" },
   { header: "In use", align: "end" },
 ];
 const HISTORY_COLUMNS: readonly DataColumn[] = [
   { header: "Change" },
-  { header: "Reason" },
+  { header: "Reason", fill: true },
   { header: "Who" },
   { header: "When", align: "end" },
 ];
 const HISTORY_EMPTY = {
   title: "No changes yet",
-  description: "Limit changes to this organization appear here.",
+  description: "Limit changes to this organization appear here",
 };
 
 // Customer-facing labels — never the operator's "override" / "entitlement" vocabulary, and no
@@ -51,22 +51,22 @@ const SOURCE_LABELS: Record<EntitlementChangeSource, string> = {
 export function OrganizationUsagePanel() {
   const tenant = useRouteTenant();
   const load = useServerFn(usageSnapshot);
-  const query = useQuery({
+  const query = useSnapshotQuery({
     queryKey: ["usage", tenant.account.id, tenant.organization.id],
     queryFn: () => load({ data: { organizationSlug: tenant.organization.slug } }),
   });
 
-  if (query.isPending) return <UsageLoading name={tenant.organization.name} />;
-  if (query.isError || query.data.status === "error") {
+  if (query.status === "pending") return <UsageLoading name={tenant.organization.name} />;
+  if (query.status === "error") {
     return (
       <FailureAlert
         title="Usage unavailable"
-        error={query.data}
-        fallback="Hub did not receive the usage snapshot. Check your connection and reload the page."
+        error={query.error}
+        fallback="Hub did not receive the usage snapshot. Check your connection and reload the page"
       />
     );
   }
-  return <UsageContent snapshot={query.data.data} />;
+  return <UsageContent snapshot={query.data} />;
 }
 
 function UsageContent({ snapshot }: { snapshot: Snapshot }) {
@@ -75,7 +75,7 @@ function UsageContent({ snapshot }: { snapshot: Snapshot }) {
     <>
       <PageHeader
         title="Usage"
-        description={`Limits and usage for ${snapshot.organization.name}.`}
+        description={`Limits and usage for ${snapshot.organization.name}`}
       />
       <SeatOverLimitBanner seats={limits.seats} />
       <Section title={LIMITS_TITLE} description={LIMITS_DESCRIPTION}>
@@ -83,7 +83,7 @@ function UsageContent({ snapshot }: { snapshot: Snapshot }) {
           <DataRow>
             <DataCell>Seats</DataCell>
             <DataCell muted>{limitLabel(limits.seats.limit)}</DataCell>
-            <DataCell align="end">{limits.seats.used}</DataCell>
+            <DataCell>{limits.seats.used}</DataCell>
           </DataRow>
           <DataRow>
             <DataCell>Members can invite</DataCell>
@@ -92,14 +92,12 @@ function UsageContent({ snapshot }: { snapshot: Snapshot }) {
                 {limits.canInviteMembers ? "Allowed" : "Not allowed"}
               </StatusPill>
             </DataCell>
-            <DataCell align="end" muted>
-              —
-            </DataCell>
+            <DataCell muted>—</DataCell>
           </DataRow>
           <DataRow>
             <DataCell>Executions this month</DataCell>
             <DataCell muted>{limitLabel(limits.executionsMonthly.limit)}</DataCell>
-            <DataCell align="end">{measureUsage(limits.executionsMonthly)}</DataCell>
+            <DataCell>{measureUsage(limits.executionsMonthly)}</DataCell>
           </DataRow>
         </DataTable>
       </Section>
@@ -123,12 +121,9 @@ function SeatOverLimitBanner({ seats }: { seats: UsageMeasure }) {
   return (
     <WarningAlert standalone title="You're over your seat limit">
       <p>
-        You have {seats.used} seats in use, but your limit is {seats.limit}.
+        You have {seats.used} seats in use, but your limit is {seats.limit}
       </p>
-      <p>
-        Your existing seats are kept — nothing was removed. You can't add more until you're within
-        the limit.
-      </p>
+      <p>Your existing seats are kept. You can't add more until you're within the limit</p>
     </WarningAlert>
   );
 }
@@ -144,13 +139,9 @@ function History({ history }: { history: Snapshot["history"] }) {
       {history.map((entry) => (
         <DataRow key={entry.id}>
           <DataCell>{SOURCE_LABELS[entry.source]}</DataCell>
-          <DataCell muted className="max-w-xs">
-            <span className="block truncate" title={entry.reason ?? undefined}>
-              {entry.reason ?? "—"}
-            </span>
-          </DataCell>
+          <DataCell muted>{entry.reason ?? "—"}</DataCell>
           <DataCell muted>{entry.actorName ?? "System"}</DataCell>
-          <DataCell align="end" muted>
+          <DataCell muted>
             <RelativeTime value={entry.createdAt} />
           </DataCell>
         </DataRow>
@@ -170,7 +161,7 @@ function measureUsage(measure: UsageMeasure): string {
 function UsageLoading({ name }: { name: string }) {
   return (
     <>
-      <PageHeader title="Usage" description={`Limits and usage for ${name}.`} />
+      <PageHeader title="Usage" description={`Limits and usage for ${name}`} />
       <Section title={LIMITS_TITLE} description={LIMITS_DESCRIPTION}>
         <DataTableSkeleton label="Limits" columns={LIMIT_COLUMNS} />
       </Section>

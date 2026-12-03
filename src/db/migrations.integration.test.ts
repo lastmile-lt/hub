@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, it } from "vitest";
+
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from "@testcontainers/postgresql";
 import { postgresDatabaseRuntime } from "./runtime/index.js";
 import type { DatabaseRuntime, QueryHandle, QueryRow } from "./runtime/index.js";
@@ -21,6 +22,11 @@ import type { OperationAuthenticator } from "../auth/operation-auth.js";
 import { EntitlementsService } from "../entitlements/service.js";
 import { migrateLegacyProjectTriggers } from "../triggers/migration.js";
 import type { MigrateProjectTriggersInput } from "./types.js";
+import { activityQuery } from "../activity/query-contract.js";
+
+const UNMATCHED_EVER = activityQuery({ view: "unmatched", range: "all" });
+
+const GITHUB_OWNER = { providerApplicationId: "42", configurationVersion: 0 };
 
 const LEGACY_MIGRATIONS = join(process.cwd(), "src/db/migrations");
 const DRIZZLE_MIGRATIONS = join(process.cwd(), "drizzle");
@@ -309,7 +315,7 @@ describe("database migration application", () => {
     assert.deepEqual(after, before);
     assert.deepEqual(await historicalShape(fixture.url), {
       authTables: 7,
-      drizzleMigrations: 51,
+      drizzleMigrations: 57,
       legacyArtifacts: null,
       legacyOperatorPrincipals: null,
       bootstrapOrganizationId: fixture.organizationId,
@@ -892,6 +898,153 @@ describe("database migration application", () => {
     }
   }, 120_000);
 
+  it("queues every existing installation when upgrading repository discovery", async () => {
+    const url = await createHistoricalBaseline({
+      postgres,
+      prefix: "installation_repository_sync",
+      through: "0048_execution_authority",
+    });
+    const connectionId = randomUUID();
+    await poolQuery(url, `insert into organization (id, name, slug) values ('org', 'Org', 'org')`);
+    await poolQuery(
+      url,
+      `insert into github_connections (id, provider_application_id, organization_id, installation_id, slug, account_id, account_login, account_type, status) values ($1, '42', 'org', 42, 'acme', '1', 'acme', 'Organization', 'active')`,
+      [connectionId],
+    );
+    await poolQuery(
+      url,
+      `insert into github_connections (provider_application_id, organization_id, installation_id, slug, account_id, account_login, account_type, status) values ('42', 'org', 43, 'no-receipt', '2', 'no-receipt', 'Organization', 'active')`,
+    );
+    for (const [deliveryId, receivedAt] of [
+      ["old", "2026-01-01"],
+      ["latest", "2026-01-02"],
+    ]) {
+      await poolQuery(
+        url,
+        `insert into provider_event_receipts (organization_id, provider, connection_id, delivery_id, signature_hash, source, payload, received_at, dropped_reason) values ('org', 'github', $1, $2, $2, 'github.installation', '{}', $3, 'github_lifecycle')`,
+        [connectionId, deliveryId, receivedAt],
+      );
+    }
+    await poolQuery(
+      url,
+      `insert into runtime_provider_activation (provider, provider_application_id, configuration_version) values ('github', '42', 0)`,
+    );
+    const database = await createDatabase(url);
+    try {
+      const pending = await database.pendingGitHubInstallationSyncs(GITHUB_OWNER);
+      assert.deepEqual(
+        pending.map((work) => work.installationId).sort((a, b) => a - b),
+        [42, 43],
+      );
+      for (const work of pending) {
+        await database.applyGitHubInstallationSync(GITHUB_OWNER, work, {
+          status: "present",
+          identity: {
+            accountId: "1",
+            accountLogin: "acme",
+            accountType: "Organization",
+            status: "active",
+          },
+          repositories: [
+            {
+              repositoryId: work.installationId + 100,
+              fullName: `acme/repo-${work.installationId}`,
+              defaultBranch: "main",
+            },
+          ],
+        });
+      }
+      assert.equal((await database.listGitHubRepositories("org")).length, 2);
+      assert.deepEqual(await database.pendingGitHubInstallationSyncs(GITHUB_OWNER), []);
+      assert.equal((await poolQuery(url, `select * from provider_event_receipts`)).rows.length, 2);
+    } finally {
+      await database.close();
+    }
+  }, 120_000);
+
+  it("applies upstream 0049 to 0054 on a database migrated by the 0.10.0-pickitoo fork", async () => {
+    const url = await createHistoricalBaseline({
+      postgres,
+      prefix: "pickitoo_fork_upgrade",
+      through: "0048_execution_authority",
+    });
+    // 0.10.0-pickitoo.7 shipped these two as 0049_big_black_bolt and 0050_plain_inbox, with the
+    // dates below; 0055 and 0056 carry the same statements.
+    const client = await createPostgresQueryRuntime(url);
+    try {
+      await client.transaction(async (transaction) => {
+        for (const [tag, when] of [
+          ["0055_linear_trigger_controls", 1789163224760],
+          ["0056_plain_inbox", 1795078654019],
+        ] as const) {
+          const migration = await readFile(join(DRIZZLE_MIGRATIONS, `${tag}.sql`), "utf8");
+          await applyMigration(transaction, migration);
+          await transaction.query(
+            `insert into drizzle.__drizzle_migrations (hash, created_at) values ($1, $2)`,
+            [createHash("sha256").update(migration).digest("hex"), when],
+          );
+        }
+      });
+    } finally {
+      await client.close();
+    }
+    await poolQuery(url, `insert into organization (id, name, slug) values ('org', 'Org', 'org')`);
+    await poolQuery(
+      url,
+      `insert into provider_event_receipts (organization_id, provider, delivery_id, signature_hash, source, payload, received_at) values ('org', 'plain', 'plain-1', 'plain-1', 'plain.note', '{}', now())`,
+    );
+
+    const database = await createDatabase(url);
+    await database.close();
+
+    const relations = await poolQuery<{ name: string; present: boolean }>(
+      url,
+      `select name, to_regclass(name) is not null as present
+       from unnest(array['github_installation_syncs', 'trigger_webhooks', 'linear_trigger_controls']) as name`,
+    );
+    assert.deepEqual(
+      relations.rows.map(({ name, present }) => [name, present]),
+      [
+        ["github_installation_syncs", true],
+        ["trigger_webhooks", true],
+        ["linear_trigger_controls", true],
+      ],
+    );
+    const columns = await poolQuery<{ column_name: string }>(
+      url,
+      `select column_name from information_schema.columns
+       where (table_name, column_name) in (
+         ('organization_connection_attempts', 'installation_choices'),
+         ('workflow_wakeups', 'waiting_for_daemon_id'),
+         ('trigger_runs', 'terminal_notification_attempts'),
+         ('provider_event_receipts', 'plain_attempts'),
+         ('provider_event_receipts', 'linear_stop_confirmation_status'))
+       order by column_name`,
+    );
+    assert.deepEqual(
+      columns.rows.map(({ column_name }) => column_name),
+      [
+        "installation_choices",
+        "linear_stop_confirmation_status",
+        "plain_attempts",
+        "terminal_notification_attempts",
+        "waiting_for_daemon_id",
+      ],
+    );
+    assert.equal(
+      (await poolQuery(url, `select 1 from provider_event_receipts where provider = 'plain'`)).rows
+        .length,
+      1,
+    );
+    await assert.rejects(
+      poolQuery(
+        url,
+        `insert into provider_event_receipts (organization_id, provider, delivery_id, signature_hash, source, payload, received_at) values ('org', 'unknown', 'unknown-1', 'unknown-1', 'x', '{}', now())`,
+      ),
+      /provider_event_receipts_provider_check/u,
+    );
+  }, 120_000);
+
   it("claims concurrent lifecycle receipts without unique-index failures", async () => {
     const url = databaseUrl(postgres, "concurrent_lifecycle_receipts");
     const database = await createDatabase(url);
@@ -906,6 +1059,7 @@ describe("database migration application", () => {
                  'lifecycle', 'Organization', 'active')`,
       );
       const lifecycleInput = {
+        providerApplicationId: "42",
         installationId: 9261,
         deliveryId: "concurrent-lifecycle-receipt",
         signatureHash: "concurrent-lifecycle-signature",
@@ -931,12 +1085,16 @@ describe("database migration application", () => {
     const database = await createDatabase(url);
     try {
       const [project] = await createProjectFixtures(database, url);
+      await poolQuery(
+        url,
+        `insert into runtime_provider_activation (provider, provider_application_id, configuration_version) values ('github', '42', 0)`,
+      );
       const connectionId = randomUUID();
       await poolQuery(
         url,
         `insert into github_connections
-           (id, organization_id, installation_id, slug, account_id, account_login, account_type, status)
-         values ('${connectionId}', 'organization-a', 9271, 'lifecycle-removal-github', 'account-9271',
+           (id, provider_application_id, organization_id, installation_id, slug, account_id, account_login, account_type, status)
+         values ('${connectionId}', '42', 'organization-a', 9271, 'lifecycle-removal-github', 'account-9271',
                  'lifecycle-removal', 'Organization', 'active');
          update project_configuration_sources
          set kind = 'github', github_connection_id = '${connectionId}', github_repository_id = 9272,
@@ -963,6 +1121,7 @@ describe("database migration application", () => {
       ]);
 
       const claim = await database.claimGitHubLifecycleReceipt({
+        providerApplicationId: "42",
         installationId: 9271,
         deliveryId: "lifecycle-removal",
         signatureHash: "lifecycle-removal-signature",
@@ -973,7 +1132,10 @@ describe("database migration application", () => {
       assert.equal(claim.status, "claimed");
       if (claim.status !== "claimed") return;
 
-      await database.applyGitHubLifecycle(claim, { status: "absent", removeBinding: true });
+      await database.applyGitHubInstallationSync(GITHUB_OWNER, claim, {
+        status: "absent",
+        removeBinding: true,
+      });
 
       const state = await poolQuery<{
         connections: number;
@@ -1030,9 +1192,9 @@ describe("database migration application", () => {
 
       assert.equal(result.status, "dropped");
       assert.equal(
-        (await database.listUnroutedProviderEventsForOrganization("organization-a")).some(
-          (event) => event.deliveryId === "unrouted-activity-receipt",
-        ),
+        (
+          await database.activity.listUnmatched("organization-a", UNMATCHED_EVER, new Date())
+        ).rows.some((event) => event.deliveryId === "unrouted-activity-receipt"),
         true,
       );
     } finally {

@@ -12,6 +12,7 @@ import { OrganizationApiKeys } from "./api-keys.js";
 import { OrganizationCliCredentials } from "./cli-credentials.js";
 import { apiKeyScopeSchema } from "./api-key-contract.js";
 import type { InstanceAuthPolicy } from "./instance-policy.js";
+import type { SocialProvider } from "./social-sign-in.js";
 import type { InstanceSetup } from "../instance-setup/index.js";
 import type { InstanceAppOnboarding } from "../instance-setup/app-onboarding.js";
 import type {
@@ -92,6 +93,8 @@ interface OrganizationAccessOptions {
   sessions: AccountSessionReader;
   baseURL: string;
   policy: InstanceAuthPolicy;
+  /** The identity providers a signed-out visitor may continue with. */
+  socialProviders: SocialProvider[];
   /** Decides whether a signed-out visitor sees the first-run welcome or ordinary sign-in. */
   instanceSetup: InstanceSetup;
   appOnboarding: InstanceAppOnboarding;
@@ -247,6 +250,7 @@ export class OrganizationAccess {
       return Response.json({
         status: "signedOut",
         registration: this.options.policy.registrationMode,
+        socialProviders: this.options.socialProviders,
         ...(invitation === undefined ? {} : { invitation: invitationSummary(invitation, true) }),
         ...(invitationId !== null && invitation === undefined
           ? { invitationUnavailable: true }
@@ -670,6 +674,13 @@ export class OrganizationAccess {
       }
       await protectLastOwner(client, access.organization.id, currentRole, input.role);
       await client.query(`update member set role = $2 where id = $1`, [target.id, input.role]);
+      if (!capabilitiesFor(input.role).manageResources) {
+        await this.options.cliCredentials.revokeForMember(
+          access.organization.id,
+          target.user_id,
+          client,
+        );
+      }
     });
     return Response.json({ memberId: input.memberId, role: input.role });
   }
@@ -696,6 +707,11 @@ export class OrganizationAccess {
       }
       await protectLastOwner(client, access.organization.id, targetRole, undefined);
       await client.query(`delete from member where id = $1`, [target.id]);
+      await this.options.cliCredentials.revokeForMember(
+        access.organization.id,
+        target.user_id,
+        client,
+      );
       await client.query(
         `update session set active_organization_id = null
          where user_id = $1 and active_organization_id = $2`,

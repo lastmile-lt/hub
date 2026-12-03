@@ -116,6 +116,24 @@ describe("Slack Socket Mode source", () => {
     await source.stop();
   });
 
+  it("reconnects when a connected socket stops responding", async () => {
+    const slack = await startSlackSocketFixture([
+      { kind: "socket", ignoreClose: true },
+      { kind: "socket" },
+    ]);
+    closers.push(() => slack.close());
+    const stream = new FailureLogStream();
+    const source = socketSource(slack, accepted, "xapp-fixture-secret", { heartbeatMs: 20 });
+
+    await runWithFailureTracking(() => source.start(ignoreTrigger), createLogger(stream));
+    await waitFor(() => slack.openCount === 2 && source.status().state === "connected");
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    assert.equal(slack.openCount, 2);
+    assertSlackFailure(stream, "slack.socket.connect", "network", "xapp-fixture-secret");
+    await source.stop();
+  });
+
   it("reconnects cleanly for refresh and reports one abnormal close", async () => {
     const slack = await startSlackSocketFixture();
     closers.push(() => slack.close());
@@ -131,21 +149,6 @@ describe("Slack Socket Mode source", () => {
     slack.terminateCurrent();
     await waitFor(() => slack.openCount === 3 && source.status().state === "connected");
     assertSlackFailure(cleanLogs, "slack.socket.connect", "network", "xapp-fixture-secret");
-    await source.stop();
-  });
-
-  it("replaces a connection that stops answering pings and keeps a healthy one", async () => {
-    const slack = await startSlackSocketFixture([{ kind: "socket", ignoreClose: true }]);
-    closers.push(() => slack.close());
-    const stream = new FailureLogStream();
-    const source = socketSource(slack, accepted, undefined, 20);
-    await runWithFailureTracking(() => source.start(ignoreTrigger), createLogger(stream));
-
-    await waitFor(() => slack.openCount === 2 && source.status().state === "connected");
-    await new Promise((resolve) => setTimeout(resolve, 150));
-
-    assert.equal(slack.openCount, 2);
-    assertSlackFailure(stream, "slack.socket.connect", "network", "xapp-fixture-secret");
     await source.stop();
   });
 
@@ -186,16 +189,11 @@ function socketSource(
   slack: { openUrl: string },
   accept: Parameters<typeof createSlackEventSource>[0]["accept"],
   appToken = "xapp-fixture-secret",
-  pingIntervalMs?: number,
+  socket: { heartbeatMs?: number } = {},
 ) {
   return createSlackEventSource({
     configuration: { provider: "slack", transport: "socket", appId: "A123", appToken },
-    socket: {
-      apiUrl: slack.openUrl,
-      random: () => 0,
-      timeoutMs: 250,
-      ...(pingIntervalMs === undefined ? {} : { pingIntervalMs }),
-    },
+    socket: { apiUrl: slack.openUrl, random: () => 0, timeoutMs: 250, ...socket },
     accept,
   });
 }

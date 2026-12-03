@@ -1,5 +1,5 @@
 /* oxlint-disable typescript-eslint/no-unsafe-type-assertion -- the generated route type cannot express a server-resolved organization slug */
-import { useQuery } from "@tanstack/react-query";
+import { useSnapshotQuery, type Snapshot } from "../queries/index.js";
 import { useNavigate } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import { useCallback } from "react";
@@ -8,9 +8,8 @@ import { CopyField } from "../components/app/copy-field.js";
 import { FailureAlert } from "../components/app/failure-alert.js";
 import { LoadingLine } from "../components/app/loading.js";
 import { Button } from "../components/ui/button.js";
-import type { Result } from "../contract/respond.js";
 import { daemonList, type BrowserDaemonList } from "./functions.js";
-import { daemonsQueryKey } from "./status.js";
+import { connectedDaemon, daemonsQueryKey } from "./status.js";
 
 const POLL_INTERVAL_MS = 2_000;
 
@@ -51,29 +50,15 @@ export type DaemonLink =
   | { state: "failed"; message: string }
   | { state: "linked"; slug: string };
 
-export function daemonLink(snapshot: {
-  isPending: boolean;
-  isError: boolean;
-  data: Result<BrowserDaemonList> | undefined;
-}): DaemonLink {
-  const connected =
-    snapshot.data?.status === "ok"
-      ? snapshot.data.data.daemons.find(
-          (daemon) => daemon.status === "active" && daemon.presence === "connected",
-        )
-      : undefined;
-  if (connected !== undefined) return { state: "linked", slug: connected.slug };
-  if (snapshot.data?.status === "error") {
-    return { state: "failed", message: snapshot.data.error.message };
-  }
-  if (snapshot.isError) {
+export function daemonLink(snapshot: Snapshot<BrowserDaemonList>): DaemonLink {
+  if (snapshot.status === "pending") return { state: "checking" };
+  if (snapshot.status === "error")
     return {
       state: "failed",
-      message: "Hub didn't answer. Check your connection, then check again.",
+      message: snapshot.error ?? "Hub didn't answer. Check your connection, then check again",
     };
-  }
-  if (snapshot.isPending) return { state: "checking" };
-  return { state: "waiting" };
+  const connected = connectedDaemon(snapshot.data.daemons);
+  return connected === undefined ? { state: "waiting" } : { state: "linked", slug: connected.slug };
 }
 
 /**
@@ -93,13 +78,12 @@ export function DaemonHandoffEntry({
   onContinue: () => void;
 }) {
   const load = useServerFn(daemonList);
-  const snapshot = useQuery({
+  const snapshot = useSnapshotQuery({
     queryKey: daemonsQueryKey(accountId, organizationId),
     queryFn: () => load({ data: { organizationSlug } }),
     refetchInterval: POLL_INTERVAL_MS,
   });
-  const refetch = snapshot.refetch;
-  const retry = useCallback(() => void refetch(), [refetch]);
+  const retry = snapshot.refetch;
   const navigate = useNavigate();
   /**
    * Connecting and skipping end the same way: at organization Home. The route has to be
@@ -140,7 +124,7 @@ export function DaemonHandoffView({
       <AuthLayout width="md">
         <AuthCard
           title="Daemon connected"
-          description={`${link.slug} is connected to this Hub. Finish the starter workflow in your terminal whenever you're ready.`}
+          description={`${link.slug} is connected to this Hub. Finish the starter workflow in your terminal whenever you're ready`}
           descriptionRole="status"
         >
           <Button onClick={onContinue}>Continue</Button>
@@ -156,7 +140,7 @@ export function DaemonHandoffView({
       >
         <CopyField label="Command" value={command} />
         <p className="text-sm text-muted-foreground">
-          Your terminal signs you in, connects this daemon, and offers to set up a starter workflow.
+          Your terminal signs you in, connects this daemon, and offers to set up a starter workflow
         </p>
         <LinkProgress link={link} onRetry={onRetry} />
         <Button variant="ghost" onClick={onContinue}>
@@ -178,7 +162,7 @@ function LinkProgress({ link, onRetry }: { link: DaemonLink; onRetry: () => void
       <FailureAlert
         title="Hub couldn't check for daemons"
         error={link.message}
-        fallback="Hub didn't answer. Check your connection, then check again."
+        fallback="Hub didn't answer. Check your connection, then check again"
         onRetry={onRetry}
       />
     );

@@ -18,7 +18,6 @@ import {
   hasRequiredLinearAgentSessionScopes,
   linearConnectionRequiresReauthorization,
 } from "../providers/linear/client.js";
-import { launchedAgent } from "./mappers.js";
 import type {
   AgentExecutionRecord,
   AgentExecutionOutputAttempt,
@@ -59,11 +58,12 @@ import type {
   AcceptLinearEventInput,
   AcceptSlackEventInput,
   DurableProviderEvent,
-  GitHubLifecycleReceiptClaim,
+  GitHubInstallationSyncOwner,
+  GitHubInstallationSyncClaim,
   GitHubLifecycleReceiptClaimInput,
   AttachmentProvider,
   AttachmentRecord,
-  GitHubLifecycleResult,
+  GitHubInstallationSyncResult,
   PersistManualEventInput,
   ProviderEventAcceptance,
   CreateProjectInput,
@@ -79,12 +79,12 @@ import type {
   LinearConnectionRecord,
   LinearAgentSessionStopConfirmationInput,
   GitHubRepositoryRecord,
+  GitHubRepositorySnapshot,
   OrganizationConnectionUsage,
-  OrganizationRunRecord,
-  UnroutedProviderEventCount,
   ProjectTriggerRoute,
   MigrateProjectTriggersInput,
   OrganizationTriggerRecord,
+  SavedOrganizationTrigger,
   OrganizationTriggerRevisionRecord,
   PendingProjectTriggerMigration,
   SaveOrganizationTriggerInput,
@@ -98,6 +98,7 @@ import type {
   TriggerRunRecord,
   WorkflowStepExecutionInput,
   WorkflowStepRunRecord,
+  WorkflowWakeupDaemonDeferral,
   WorkflowWakeupRecord,
   WorkflowAgentCompletionInput,
   WorkflowDeadlineKind,
@@ -105,6 +106,7 @@ import type {
   ProjectActivityRunListRecord,
   OrganizationEntitlementsRecord,
   OperatorOrganizationRecord,
+  OperatorMemberRecord,
   StampOrganizationEntitlementsInput,
   OverrideOrganizationEntitlementsInput,
   ClearOrganizationEntitlementsOverrideInput,
@@ -124,10 +126,7 @@ import {
   mergeOverrides,
 } from "../entitlements/catalog.js";
 import { toProviderEventReceiptRecordSummary } from "./mappers.js";
-import {
-  isUnroutedProviderEventDropReasonCode,
-  type ProviderEventDropReasonCode,
-} from "../triggers/drop-reason.js";
+import type { ProviderEventDropReasonCode } from "../triggers/drop-reason.js";
 
 const OUTPUT_ATTEMPT_LEASE_MS = 5 * 60_000;
 
@@ -176,6 +175,58 @@ export function createMemoryDatabase(options: MemoryDatabaseOptions = {}): Datab
 
 class MemoryDatabase implements Database {
   // This test double has no background work. Scheduling tests use the actual embedded/PG runtime.
+  // Activity reads are SQL aggregates; their tests run against Postgres and embedded PGlite.
+  readonly activity: import("../activity/index.js").ActivityStore = {
+    async listRuns() {
+      return { rows: [], total: 0, totalCapped: false, hasNext: false };
+    },
+    async listUnmatched() {
+      return { rows: [], total: 0, totalCapped: false, hasNext: false };
+    },
+    async filterOptions() {
+      return { triggers: [], daemons: [] };
+    },
+    async findRun() {
+      return undefined;
+    },
+    async findUnmatched() {
+      return undefined;
+    },
+    async findRunIdForExecution() {
+      return undefined;
+    },
+    async summarize() {
+      return {
+        statuses: { running: 0, succeeded: 0, failed: 0, timed_out: 0, rejected: 0 },
+        triggers: [],
+        daemons: [],
+      };
+    },
+    async summarizeProviders() {
+      return [];
+    },
+    async latestRun() {
+      return undefined;
+    },
+    async lastRuns() {
+      return [];
+    },
+  };
+  readonly webhooks: import("../triggers/webhook/index.js").WebhookStore = {
+    async list() {
+      return [];
+    },
+    async rotate() {
+      return undefined;
+    },
+    async authenticate() {
+      return undefined;
+    },
+    async accept() {
+      return { status: "unauthorized" };
+    },
+  };
+
   get schedules(): import("../triggers/schedule/index.js").ScheduleStore {
     return (
       this.options.schedules ?? {
@@ -316,6 +367,9 @@ class MemoryDatabase implements Database {
       terminalNotificationPendingAt: null,
       terminalNotificationDeliveredAt: null,
       terminalNotificationLeaseExpiresAt: null,
+      terminalNotificationAttempts: 0,
+      terminalNotificationNextAttemptAt: null,
+      terminalNotificationAbandonedAt: null,
       createdAt: now,
       completedAt: null,
     };
@@ -347,6 +401,7 @@ class MemoryDatabase implements Database {
       availableAt: now,
       leaseExpiresAt: null,
       leasedBeforeClaim: false,
+      waitingForDaemonId: null,
     });
     return { run, created: true };
   }
@@ -592,25 +647,42 @@ class MemoryDatabase implements Database {
     );
   }
 
-  async releaseWorkflowWakeup(triggerRunId: string, now: Date, claimedLease: Date) {
+  async deferWorkflowWakeupForDaemon(
+    triggerRunId: string,
+    claimedLease: Date,
+    deferral: WorkflowWakeupDaemonDeferral,
+  ) {
     const wakeup = this.workflowWakeups.get(triggerRunId);
-    if (wakeup?.leaseExpiresAt?.getTime() === claimedLease.getTime()) wakeup.leaseExpiresAt = now;
+    if (wakeup?.leaseExpiresAt?.getTime() !== claimedLease.getTime()) return;
+    this.workflowWakeups.set(triggerRunId, {
+      ...wakeup,
+      leaseExpiresAt: deferral.releasedAt,
+      availableAt: deferral.retryAt,
+      waitingForDaemonId: deferral.daemonId,
+    });
   }
 
-  async claimWorkflowWakeup(now: Date, leaseMs: number, excludedRunIds: readonly string[] = []) {
+  async claimWorkflowWakeup(
+    now: Date,
+    leaseMs: number,
+    dispatchableDaemonIds: readonly string[] = [],
+  ) {
     const candidate = Array.from(this.workflowWakeups.values())
       .filter(
         (wakeup) =>
-          !excludedRunIds.includes(wakeup.triggerRunId) &&
-          wakeup.availableAt <= now &&
+          (wakeup.availableAt <= now ||
+            (wakeup.waitingForDaemonId !== null &&
+              dispatchableDaemonIds.includes(wakeup.waitingForDaemonId))) &&
           (wakeup.leaseExpiresAt === null || wakeup.leaseExpiresAt <= now),
       )
       .sort((left, right) => left.availableAt.getTime() - right.availableAt.getTime())[0];
     if (candidate === undefined) return undefined;
     const claimed = {
       ...candidate,
+      availableAt: candidate.availableAt <= now ? candidate.availableAt : now,
       leaseExpiresAt: new Date(now.getTime() + leaseMs),
       leasedBeforeClaim: candidate.leaseExpiresAt !== null,
+      waitingForDaemonId: null,
     };
     this.workflowWakeups.set(candidate.triggerRunId, claimed);
     return claimed;
@@ -626,6 +698,7 @@ class MemoryDatabase implements Database {
           : current.availableAt,
       leaseExpiresAt: null,
       leasedBeforeClaim: false,
+      waitingForDaemonId: null,
     });
   }
 
@@ -863,6 +936,7 @@ class MemoryDatabase implements Database {
           availableAt: now,
           leaseExpiresAt: null,
           leasedBeforeClaim: false,
+          waitingForDaemonId: null,
         });
       }
       return;
@@ -1126,6 +1200,7 @@ class MemoryDatabase implements Database {
       availableAt: now,
       leaseExpiresAt: null,
       leasedBeforeClaim: false,
+      waitingForDaemonId: null,
     });
     return { stepRun: updatedStep, run };
   }
@@ -1236,6 +1311,7 @@ class MemoryDatabase implements Database {
           availableAt: now,
           leaseExpiresAt: null,
           leasedBeforeClaim: false,
+          waitingForDaemonId: null,
         });
       }
     }
@@ -1249,8 +1325,11 @@ class MemoryDatabase implements Database {
           run.status !== "running" &&
           run.terminalNotificationPendingAt !== null &&
           run.terminalNotificationDeliveredAt === null &&
+          run.terminalNotificationAbandonedAt === null &&
           (run.terminalNotificationLeaseExpiresAt === null ||
-            run.terminalNotificationLeaseExpiresAt <= now),
+            run.terminalNotificationLeaseExpiresAt <= now) &&
+          (run.terminalNotificationNextAttemptAt === null ||
+            run.terminalNotificationNextAttemptAt <= now),
       )
       .sort((left, right) => {
         const time =
@@ -1262,9 +1341,47 @@ class MemoryDatabase implements Database {
     const updated = {
       ...candidate,
       terminalNotificationLeaseExpiresAt: new Date(now.getTime() + leaseMs),
+      terminalNotificationAttempts: candidate.terminalNotificationAttempts + 1,
     };
     this.triggerRuns.set(updated.id, updated);
     return updated;
+  }
+
+  async retryWorkflowRunTerminalNotification(triggerRunId: string, nextAttemptAt: Date) {
+    const run = this.undeliveredTerminalNotification(triggerRunId);
+    if (run === undefined) return;
+    this.triggerRuns.set(run.id, {
+      ...run,
+      terminalNotificationLeaseExpiresAt: null,
+      terminalNotificationNextAttemptAt: nextAttemptAt,
+    });
+  }
+
+  async abandonWorkflowRunTerminalNotification(triggerRunId: string, abandonedAt: Date) {
+    const run = this.undeliveredTerminalNotification(triggerRunId);
+    if (run === undefined) return;
+    this.triggerRuns.set(run.id, {
+      ...run,
+      terminalNotificationLeaseExpiresAt: null,
+      terminalNotificationNextAttemptAt: null,
+      terminalNotificationAbandonedAt: abandonedAt,
+    });
+  }
+
+  private undeliveredTerminalNotification(
+    triggerRunId: string,
+  ): AcceptedTriggerRunRecord | undefined {
+    const run = this.triggerRuns.get(triggerRunId);
+    if (
+      run === undefined ||
+      run.outcome !== "accepted" ||
+      run.terminalNotificationPendingAt === null ||
+      run.terminalNotificationDeliveredAt !== null ||
+      run.terminalNotificationAbandonedAt !== null
+    ) {
+      return undefined;
+    }
+    return run;
   }
 
   async markWorkflowRunTerminalNotificationDelivered(
@@ -1501,45 +1618,113 @@ class MemoryDatabase implements Database {
     };
   }
 
-  async claimGitHubLifecycleReceipt(
-    input: GitHubLifecycleReceiptClaimInput,
-  ): Promise<GitHubLifecycleReceiptClaim> {
-    const connection = await this.findGitHubConnection(input.installationId);
-    if (connection === undefined) {
-      return { status: "duplicate", providerEventReceiptId: input.deliveryId };
+  private readonly githubInstallationSyncs = new Map<
+    string,
+    GitHubLifecycleReceiptClaimInput & { connectionId: string | null; retryAt: number | null }
+  >();
+  private readonly githubSyncs = new Map<number, Promise<unknown>>();
+
+  async synchronizeGitHubInstallation<T>(
+    installationId: number,
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    const previous = this.githubSyncs.get(installationId) ?? Promise.resolve();
+    const next = previous.catch(() => undefined).then(operation);
+    this.githubSyncs.set(installationId, next);
+    try {
+      return await next;
+    } finally {
+      if (this.githubSyncs.get(installationId) === next) this.githubSyncs.delete(installationId);
     }
-    const existing = this.findReceiptId(
-      connection.organizationId,
-      input.deliveryId,
-      input.signatureHash,
-    );
-    if (existing !== undefined) {
-      return { status: "duplicate", providerEventReceiptId: existing };
-    }
-    const receipt = this.insertProviderEventReceipt({
-      organizationId: connection.organizationId,
-      provider: "github",
-      connectionId: connection.id,
-      resourceId: null,
-      input: { ...input, dropReason: "github_lifecycle" },
-    });
-    return {
-      status: "claimed",
-      providerEventReceiptId: receipt.id,
-      installationId: input.installationId,
-    };
   }
 
-  async applyGitHubLifecycle(
-    claim: Extract<GitHubLifecycleReceiptClaim, { status: "claimed" }>,
-    result: GitHubLifecycleResult,
+  pendingGitHubInstallationSyncs(owner: GitHubInstallationSyncOwner) {
+    return Promise.resolve(
+      [...this.githubInstallationSyncs.entries()]
+        .filter(
+          ([, receipt]) =>
+            receipt.providerApplicationId === owner.providerApplicationId &&
+            receipt.retryAt !== null &&
+            receipt.retryAt <= Date.now() &&
+            (receipt.connectionId !== null || this.githubConnections.has(receipt.installationId)),
+        )
+        .map(([id, receipt]) => ({
+          status: "claimed" as const,
+          installationSyncId: id,
+          installationId: receipt.installationId,
+          removeBinding: receipt.source === "github.installation",
+        })),
+    );
+  }
+
+  async claimGitHubLifecycleReceipt(
+    input: GitHubLifecycleReceiptClaimInput,
+  ): Promise<GitHubInstallationSyncClaim> {
+    const existing = [...this.githubInstallationSyncs.entries()].find(
+      ([, receipt]) =>
+        receipt.deliveryId === input.deliveryId || receipt.signatureHash === input.signatureHash,
+    );
+    if (existing !== undefined) return { status: "duplicate", installationSyncId: existing[0] };
+    const connection = await this.findGitHubConnection(input.installationId);
+    const id = randomUUID();
+    this.githubInstallationSyncs.set(id, {
+      ...input,
+      connectionId: connection?.id ?? null,
+      retryAt: Date.now(),
+    });
+    if (connection !== undefined)
+      this.insertProviderEventReceipt({
+        organizationId: connection.organizationId,
+        provider: "github",
+        connectionId: connection.id,
+        resourceId: null,
+        input: { ...input, dropReason: "github_lifecycle" },
+      });
+    return { status: "claimed", installationSyncId: id, installationId: input.installationId };
+  }
+
+  async applyGitHubInstallationSync(
+    owner: GitHubInstallationSyncOwner,
+    claim: Extract<GitHubInstallationSyncClaim, { status: "claimed" }>,
+    result: GitHubInstallationSyncResult,
   ): Promise<void> {
-    const evidence = this.providerEventReceipts.get(claim.providerEventReceiptId);
-    if (evidence?.droppedReason !== "github_lifecycle") return;
-    if (result.status !== "absent" || !result.removeBinding) return;
+    const receipt = this.githubInstallationSyncs.get(claim.installationSyncId);
+    if (
+      receipt === undefined ||
+      receipt.retryAt === null ||
+      receipt.providerApplicationId !== owner.providerApplicationId
+    )
+      return;
     const connection = this.githubConnections.get(claim.installationId);
-    if (connection === undefined) return;
+    if (connection === undefined && receipt.connectionId === null) return;
+    receipt.retryAt = null;
+    if (
+      connection === undefined ||
+      (receipt.connectionId !== null && receipt.connectionId !== connection.id)
+    )
+      return;
+    receipt.connectionId = connection.id;
+    if (
+      this.findReceiptId(connection.organizationId, receipt.deliveryId, receipt.signatureHash) ===
+      undefined
+    )
+      this.insertProviderEventReceipt({
+        organizationId: connection.organizationId,
+        provider: "github",
+        connectionId: connection.id,
+        resourceId: null,
+        input: { ...receipt, dropReason: "github_lifecycle" },
+      });
+    if (result.status === "present") {
+      this.githubConnections.set(claim.installationId, { ...connection, ...result.identity });
+      await this.replaceGitHubRepositorySnapshot(connection, result.repositories);
+      return;
+    }
+    if (!result.removeBinding) return;
     this.githubConnections.delete(claim.installationId);
+    for (const [key, repository] of this.githubRepositories) {
+      if (repository.connectionId === connection.id) this.githubRepositories.delete(key);
+    }
     for (const [projectId, source] of this.githubConfigurationSources) {
       if (source.githubConnectionId !== connection.id) continue;
       this.configurationAuthorities.set(projectId, "manual");
@@ -1563,15 +1748,26 @@ class MemoryDatabase implements Database {
     }
   }
 
-  releaseGitHubLifecycleReceipt(providerEventReceiptId: string): Promise<void> {
-    const receipt = this.providerEventReceipts.get(providerEventReceiptId);
-    if (receipt?.droppedReason !== "github_lifecycle") return Promise.resolve();
-    this.providerEventReceipts.delete(providerEventReceiptId);
-    this.providerEventReceiptIdsByDelivery.delete(
-      triggerDeliveryKey(receipt.organizationId, receipt.deliveryId),
-    );
-    if (receipt.signatureHash !== null)
-      this.providerEventReceiptIdsBySignature.delete(receipt.signatureHash);
+  private async replaceGitHubRepositorySnapshot(
+    connection: GitHubConnectionRecord,
+    repositories: GitHubRepositorySnapshot,
+  ): Promise<void> {
+    for (const [key, repository] of this.githubRepositories) {
+      if (
+        repository.connectionId === connection.id &&
+        !repositories.some((item) => item.repositoryId === repository.repositoryId)
+      )
+        this.githubRepositories.delete(key);
+    }
+    await this.upsertGitHubRepositories(connection.organizationId, connection.id, repositories);
+  }
+
+  retryGitHubInstallationSync(
+    _owner: GitHubInstallationSyncOwner,
+    installationSyncId: string,
+  ): Promise<void> {
+    const receipt = this.githubInstallationSyncs.get(installationSyncId);
+    if (receipt !== undefined && receipt.retryAt !== null) receipt.retryAt = Date.now() + 30_000;
     return Promise.resolve();
   }
 
@@ -2883,20 +3079,9 @@ class MemoryDatabase implements Database {
     return revision?.triggerId === triggerId ? revision : undefined;
   }
 
-  async findOrganizationTriggerMigrationRevision(
-    triggerId: string,
-  ): Promise<OrganizationTriggerRevisionRecord | undefined> {
-    return Array.from(this.organizationTriggerRevisions.values())
-      .filter(
-        (revision) =>
-          revision.triggerId === triggerId && revision.sourceKind === "project_migration",
-      )
-      .sort((left, right) => left.version - right.version)[0];
-  }
-
   async saveOrganizationTrigger(
     input: SaveOrganizationTriggerInput,
-  ): Promise<OrganizationTriggerRecord> {
+  ): Promise<SavedOrganizationTrigger> {
     const existing =
       input.triggerId === undefined ? undefined : this.organizationTriggers.get(input.triggerId);
     if (existing !== undefined && existing.organizationId !== input.organizationId) {
@@ -2979,7 +3164,7 @@ class MemoryDatabase implements Database {
           input.name,
       })),
     );
-    return trigger;
+    return { trigger };
   }
 
   private createTriggerRuntimeProject(input: {
@@ -3052,6 +3237,24 @@ class MemoryDatabase implements Database {
     return this.operatorOrganizations().find((organization) => organization.slug === slug);
   }
 
+  /** The in-memory store keeps no user records, so a fixture membership's user id stands in for
+   * the member's name and email. */
+  async listOrganizationMembersForOperator(
+    organizationId: string,
+  ): Promise<OperatorMemberRecord[]> {
+    const joinedAt = this.options.now?.() ?? new Date();
+    return (this.options.memberships ?? [])
+      .filter((membership) => membership.organizationId === organizationId)
+      .map((membership) => ({
+        id: membership.membershipId,
+        userId: membership.userId,
+        name: membership.userId,
+        email: membership.userId,
+        role: membership.role,
+        joinedAt,
+      }));
+  }
+
   async findOrganizationSlugById(organizationId: string): Promise<string | undefined> {
     return this.operatorOrganizations().find((organization) => organization.id === organizationId)
       ?.slug;
@@ -3061,11 +3264,13 @@ class MemoryDatabase implements Database {
    * organizations only through those, so the operator picker reads the same source. */
   private operatorOrganizations(): OperatorOrganizationRecord[] {
     const seen = new Map<string, OperatorOrganizationRecord>();
+    const createdAt = this.options.now?.() ?? new Date();
     for (const membership of this.options.memberships ?? []) {
       seen.set(membership.organizationId, {
         id: membership.organizationId,
         name: membership.organizationName,
         slug: membership.organizationSlug,
+        createdAt,
       });
     }
     return Array.from(seen.values()).sort((left, right) => left.name.localeCompare(right.name));
@@ -3331,7 +3536,7 @@ class MemoryDatabase implements Database {
     return rows[0];
   }
 
-  async upsertGitHubRepositories(
+  private async upsertGitHubRepositories(
     organizationId: string,
     connectionId: string,
     repositories: Array<
@@ -3414,90 +3619,6 @@ class MemoryDatabase implements Database {
             },
           ];
     });
-  }
-
-  async listUnroutedProviderEventsForOrganization(organizationId: string) {
-    const routedReceiptIds = new Set(
-      [...this.triggerRuns.values()].map((run) => run.providerEventReceiptId),
-    );
-    return [...this.providerEventReceipts.values()]
-      .filter(
-        (receipt) =>
-          receipt.organizationId === organizationId &&
-          receipt.droppedReason !== null &&
-          // Same codes as the Postgres query: a stop receipt was handled, not left unrouted.
-          isUnroutedProviderEventDropReasonCode(receipt.droppedReason) &&
-          !routedReceiptIds.has(receipt.id),
-      )
-      .sort(
-        (left, right) =>
-          right.receivedAt.getTime() - left.receivedAt.getTime() || right.id.localeCompare(left.id),
-      )
-      .slice(0, 50)
-      .map(toProviderEventReceiptRecordSummary);
-  }
-
-  async listOrganizationRunsSince(
-    organizationId: string,
-    since: Date,
-    limit: number,
-  ): Promise<OrganizationRunRecord[]> {
-    return [...this.triggerRuns.values()]
-      .filter((run) => run.organizationId === organizationId && run.createdAt >= since)
-      .sort(
-        (left, right) =>
-          right.createdAt.getTime() - left.createdAt.getTime() || right.id.localeCompare(left.id),
-      )
-      .slice(0, limit)
-      .flatMap((run) => {
-        const receipt = this.providerEventReceipts.get(run.providerEventReceiptId);
-        if (receipt === undefined) return [];
-        const step = this.listSteps(run.id).find(
-          (candidate) => candidate.agentExecutionId !== null,
-        );
-        const execution =
-          step?.agentExecutionId == null
-            ? undefined
-            : this.agentExecutions.get(step.agentExecutionId);
-        return [
-          {
-            id: run.id,
-            triggerName: run.configuredTriggerName,
-            provider: receipt.provider,
-            source: receipt.source,
-            status: run.status,
-            receivedAt: receipt.receivedAt,
-            agent: launchedAgent(execution?.launchIntent?.agent),
-          },
-        ];
-      });
-  }
-
-  async countUnroutedProviderEventsSince(
-    organizationId: string,
-    since: Date,
-  ): Promise<UnroutedProviderEventCount[]> {
-    const routedReceiptIds = new Set(
-      [...this.triggerRuns.values()].map((run) => run.providerEventReceiptId),
-    );
-    const counts = new Map<ProviderEventReceiptRecord["provider"], number>();
-    for (const receipt of this.providerEventReceipts.values()) {
-      if (
-        receipt.organizationId !== organizationId ||
-        receipt.receivedAt < since ||
-        routedReceiptIds.has(receipt.id) ||
-        (receipt.droppedReason !== "no_project_route" &&
-          receipt.droppedReason !== "no_trigger_for_source")
-      ) {
-        continue;
-      }
-      counts.set(receipt.provider, (counts.get(receipt.provider) ?? 0) + 1);
-    }
-    return [...counts.entries()]
-      .map(([provider, count]) => ({ provider, count }))
-      .sort(
-        (left, right) => right.count - left.count || left.provider.localeCompare(right.provider),
-      );
   }
 
   async isOrganizationMember(): Promise<boolean> {

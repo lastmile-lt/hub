@@ -348,15 +348,57 @@
     {
       "idx": 49,
       "version": "7",
-      "when": 1789163224760,
-      "tag": "0049_big_black_bolt",
+      "when": 1795078654020,
+      "tag": "0049_github_installation_syncs",
       "breakpoints": true
     },
     {
       "idx": 50,
       "version": "7",
-      "when": 1795078654019,
-      "tag": "0050_plain_inbox",
+      "when": 1795078654021,
+      "tag": "0050_github_installation_choices",
+      "breakpoints": true
+    },
+    {
+      "idx": 51,
+      "version": "7",
+      "when": 1795171114885,
+      "tag": "0051_trigger_webhooks",
+      "breakpoints": true
+    },
+    {
+      "idx": 52,
+      "version": "7",
+      "when": 1795502404666,
+      "tag": "0052_dashboard_activity_indexes",
+      "breakpoints": true
+    },
+    {
+      "idx": 53,
+      "version": "7",
+      "when": 1795668173956,
+      "tag": "0053_workflow_engine_load",
+      "breakpoints": true
+    },
+    {
+      "idx": 54,
+      "version": "7",
+      "when": 1795681008319,
+      "tag": "0054_terminal_notification_retries",
+      "breakpoints": true
+    },
+    {
+      "idx": 55,
+      "version": "7",
+      "when": 1796284850710,
+      "tag": "0055_linear_trigger_controls",
+      "breakpoints": true
+    },
+    {
+      "idx": 56,
+      "version": "7",
+      "when": 1796284852089,
+      "tag": "0056_plain_inbox",
       "breakpoints": true
     }
   ]
