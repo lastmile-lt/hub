@@ -187,6 +187,38 @@ describe("Plain internal investigations", () => {
       ["note", "t_example", "c_example", "Internal findings"],
     ]);
   });
+  it("publishes findings and a suggestion from a manually launched workflow with a verified timeline entry", async () => {
+    const { f, first, draft, execute } = await workflowDiscussionFixture();
+    first.createdBy.__typename = "UserActor";
+    f.client.manualDiscussionWorkflow = async (thread, customer, discussion, message) => {
+      assert.deepEqual(
+        [thread, customer, discussion, message],
+        ["t_example", "c_example", "d_one", first.id],
+      );
+      return { workflowId: null };
+    };
+    await execute();
+    assert.deepEqual(f.calls, [
+      ["suggestion", "t_example", "entry", draft.markdown],
+      ["note", "t_example", "c_example", "Internal findings"],
+    ]);
+  });
+  it("keeps an ordinary teammate's marked first message in the discussion", async () => {
+    const { f, first, execute } = await workflowDiscussionFixture();
+    first.createdBy.__typename = "UserActor";
+    await execute(false);
+    await assert.rejects(execute(), /plain_draft_requires_opted_in/u);
+    assert.deepEqual(f.calls, [["discussion", "d_one", "Internal findings"]]);
+  });
+  it("accepts a persisted note whose leading draft marker was escaped by Plain", async () => {
+    const { f, event, execute } = await draftFixture();
+    event.text = String.raw`  \[suggest-reply] Investigate`;
+    await execute();
+    assert.deepEqual(
+      f.calls.map(([kind]) => kind),
+      ["suggestion", "note"],
+    );
+  });
   it("keeps a revised draft in the note when the composer already has a suggestion", async () => {
     const { f, draft, execute } = await workflowDiscussionFixture();
     await execute();

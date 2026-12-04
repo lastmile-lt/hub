@@ -84,6 +84,9 @@ export async function fixture(source: "plain.note" | "plain.discussion" = "plain
     async discussionOrigin() {
       return null;
     },
+    async manualDiscussionWorkflow() {
+      return null;
+    },
     async sourceWorkflow() {
       return null;
     },
