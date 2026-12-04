@@ -9,6 +9,7 @@ import type { AgentConnection, AgentSnapshot } from "../daemons/agents/index.js"
 import type { LaunchMachineIntent } from "../dispatcher/launch-machine-intent.js";
 import type { DaemonCreateAgentOptions } from "../daemons/protocol.js";
 import { readMcpMessage } from "../test-utils/mcp-response.js";
+import type { ImageCandidate, ImageDownloader } from "../attachments/images.js";
 
 class TestAgents implements AgentConnection {
   readonly agents = new Map<string, AgentSnapshot>();
@@ -33,10 +34,13 @@ class TestAgents implements AgentConnection {
     if (!agent) throw new Error("missing");
     return agent;
   }
-  async send(agentId: string, messageId: string, text: string) {
+  /** The arguments after the timeout: none unless the message carries images. */
+  readonly imageArguments: unknown[][] = [];
+  async send(agentId: string, messageId: string, text: string, ...rest: unknown[]) {
     if (this.messages.has(messageId)) return;
     this.messages.add(messageId);
     this.deliveries.push({ agentId, text });
+    this.imageArguments.push(rest.slice(1));
     // The daemon resumes a stored agent from persistence when it receives a message.
     this.agents.set(agentId, { ...(await this.get(agentId)), status: "running" });
   }
@@ -64,7 +68,7 @@ class TestAgents implements AgentConnection {
   }
 }
 
-async function fixture(now = Date.now) {
+async function fixture(now = Date.now, imageDownloader?: ImageDownloader) {
   const database = createMemoryDatabase();
   const connection = new TestAgents();
   const outputs = new OutputExecutorRegistry();
@@ -76,7 +80,14 @@ async function fixture(now = Date.now) {
       replies.push({ executionId: input.agentExecutionId, context: input.outputContext });
     },
   });
-  const sessions = new AgentSessions(database, "secret", "https://hub.test", outputs, now);
+  const sessions = new AgentSessions(
+    database,
+    "secret",
+    "https://hub.test",
+    outputs,
+    now,
+    imageDownloader === undefined ? undefined : () => imageDownloader,
+  );
   const capabilities = createExecutionCapabilityServer({
     database,
     outputs,
@@ -450,4 +461,87 @@ test("a ping cannot send more work after the inherited deadline while timeout cl
   });
   await expect(next.dispatch()).rejects.toThrow("execution_deadline_exceeded");
   expect(f.connection.deliveries).toHaveLength(1);
+});
+
+const PNG = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
+const image = (id: string, origin: ImageCandidate["origin"], size = PNG.byteLength) => ({
+  id,
+  filename: `${id}.png`,
+  contentType: "image/png",
+  size,
+  message: origin === "trigger" ? "1700000002.000" : "1700000001.000",
+  origin,
+  locator: { teamId: "T1", fileId: id },
+});
+
+test("without the image opt-in the message is sent exactly as before", async () => {
+  const downloads: string[] = [];
+  const f = await fixture(Date.now, async ({ id }) => {
+    downloads.push(id);
+    return new Response(PNG);
+  });
+  const run = await f.arrival(false, "daemon", {}, "Look at this");
+  await run.dispatch();
+  expect(f.connection.deliveries.map(({ text }) => text)).toEqual(["Look at this"]);
+  expect(f.connection.imageArguments).toEqual([[]]);
+  expect(downloads).toEqual([]);
+});
+
+test("a new agent gets the conversation's images; a continuation gets only its own message's", async () => {
+  const downloads: string[] = [];
+  const f = await fixture(Date.now, async ({ id }) => {
+    downloads.push(id);
+    if (id === "broken") throw new Error("Slack file broken is unavailable");
+    return new Response(PNG);
+  });
+  const images = {
+    candidates: [image("F_now", "trigger"), image("broken", "history"), image("F_old", "history")],
+    complete: true,
+  };
+  const first = await f.arrival("thread", "daemon", {}, "What is wrong here?", { images });
+  await first.dispatch();
+  const followUp = await f.arrival("thread", "daemon", {}, "And now?", {
+    images: { candidates: [image("F_next", "trigger"), image("F_now", "history")], complete: true },
+  });
+  await followUp.dispatch();
+
+  expect(downloads).toEqual(["F_now", "broken", "F_old", "F_next"]);
+  const sent = { data: Buffer.from(PNG).toString("base64"), mimeType: "image/png" };
+  expect(f.connection.imageArguments).toEqual([[[sent, sent]], [[sent]]]);
+  const [firstText, followUpText] = f.connection.deliveries.map(({ text }) => text);
+  expect(firstText).toContain(
+    JSON.stringify([
+      { id: "F_now", filename: "F_now.png", message: "1700000002.000", status: "loaded" },
+      {
+        id: "broken",
+        filename: "broken.png",
+        message: "1700000001.000",
+        status: "failed",
+        reason: "download_failed",
+      },
+      { id: "F_old", filename: "F_old.png", message: "1700000001.000", status: "loaded" },
+    ]),
+  );
+  expect(firstText?.endsWith("What is wrong here?")).toBe(true);
+  expect(followUpText).toContain('"id":"F_next"');
+  expect(followUpText).not.toContain('"id":"F_now"');
+});
+
+test("image problems never stop the prompt: caps and an unavailable downloader are reported", async () => {
+  const f = await fixture();
+  const images = {
+    candidates: [image("huge", "trigger", 6 * 1024 * 1024), image("F1", "history")],
+    complete: false,
+  };
+  const run = await f.arrival(false, "daemon", {}, "Check", { images });
+  await run.dispatch();
+  const [text] = f.connection.deliveries.map((delivery) => delivery.text);
+  expect(text).toContain(
+    '"id":"huge","filename":"huge.png","message":"1700000002.000","status":"skipped_too_large"',
+  );
+  expect(text).toContain(
+    '"id":"F1","filename":"F1.png","message":"1700000001.000","status":"failed","reason":"provider_unavailable"',
+  );
+  expect(text).toContain("could not list every image");
+  expect(f.connection.imageArguments).toEqual([[]]);
 });

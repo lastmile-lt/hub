@@ -6,6 +6,7 @@ import {
 } from "../../hub/protocol.js";
 import type { DaemonCreateAgentOptions, DaemonAgentStreamEvent } from "../protocol.js";
 import { DaemonResponseLostError } from "../protocol.js";
+import type { AgentImage } from "../../attachments/images.js";
 
 const SnapshotSchema = z.object({
   id: z.string(),
@@ -24,7 +25,13 @@ export interface AgentConnection {
     timeoutMs?: number,
   ): Promise<AgentSnapshot>;
   get(agentId: string): Promise<AgentSnapshot>;
-  send(agentId: string, messageId: string, text: string, timeoutMs?: number): Promise<void>;
+  send(
+    agentId: string,
+    messageId: string,
+    text: string,
+    timeoutMs?: number,
+    images?: readonly AgentImage[],
+  ): Promise<void>;
   restore(workspaceId: string, timeoutMs?: number): Promise<boolean>;
   control(agentId: string, workspaceId: string, action: "interrupt" | "archive"): Promise<void>;
   watch(agentId: string, listener: (event: AgentEvent) => void): Promise<() => void>;
@@ -201,7 +208,13 @@ export class DaemonAgents implements AgentConnection {
       );
     return SnapshotSchema.parse(response["agent"]);
   }
-  async send(agentId: string, messageId: string, text: string, timeoutMs?: number): Promise<void> {
+  async send(
+    agentId: string,
+    messageId: string,
+    text: string,
+    timeoutMs?: number,
+    images?: readonly AgentImage[],
+  ): Promise<void> {
     await this.request(
       {
         type: "send_agent_message_request",
@@ -209,6 +222,8 @@ export class DaemonAgents implements AgentConnection {
         messageId,
         text,
         activeTurnBehavior: "steer",
+        // Without images the request stays exactly what it was before images existed.
+        ...(images === undefined || images.length === 0 ? {} : { images }),
       },
       timeoutMs,
     );

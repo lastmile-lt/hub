@@ -18,6 +18,21 @@ import {
   hashAgentExecutionCompletionToken,
 } from "../agent-executions/completion-token.js";
 import type { AgentSessionAction, AgentSessionRecord } from "./types.js";
+import {
+  describeImages,
+  IMAGE_LIMITS,
+  ImageUnavailableError,
+  loadImages,
+  type AgentImage,
+  type ImageDownloader,
+  type ImageReport,
+} from "../attachments/images.js";
+
+interface LoadedImages {
+  images: AgentImage[];
+  report: ImageReport[];
+  complete: boolean;
+}
 export type { AgentSessionRecord, AgentSessionAction } from "./types.js";
 
 export class AgentSessionError extends Error {}
@@ -30,6 +45,8 @@ export class AgentSessions {
     private readonly publicBaseUrl: string,
     private readonly outputs: OutputExecutorRegistry,
     private readonly now: () => number = Date.now,
+    /** Downloads an intent's images through its trigger provider; absent when none can. */
+    private readonly imageDownloader?: (intent: LaunchMachineIntent) => ImageDownloader | undefined,
   ) {}
 
   async dispatch(input: {
@@ -77,6 +94,12 @@ export class AgentSessions {
       !storedSession || (await isFinishedCredentialedSession(storedSession))
         ? await input.createOptions()
         : undefined;
+    // Downloads must not hold the session lock. A new agent gets the conversation's images; a
+    // continuation already saw the earlier ones and gets only those of its own message.
+    const images = await this.loadImages(
+      input,
+      storedSession === undefined || storedSession.agentId === null || options !== undefined,
+    );
     const dispatched = await this.database.withAdvisoryLock(`agent-session:${lockId}`, async () => {
       const tools = executionToolDefinitions(
         input.intent.outputSchema,
@@ -162,7 +185,7 @@ export class AgentSessions {
         startupTimeoutMs,
       );
       await this.database.attachExecutionToSession(input.executionId, id, action);
-      const unsubscribe = await this.deliver(input, agentId, startupTimeoutMs);
+      const unsubscribe = await this.deliver(input, agentId, startupTimeoutMs, images);
       return { agentId, unsubscribe, action };
     });
     return dispatched ?? this.dispatch(input);
@@ -205,6 +228,7 @@ export class AgentSessions {
     },
     agentId: string,
     startupTimeoutMs: number,
+    images: LoadedImages | undefined,
   ): Promise<() => void> {
     const unsubscribe = await input.connection.watch(agentId, input.onEvent);
     try {
@@ -228,17 +252,46 @@ export class AgentSessions {
           );
         }
       }
+      if (images !== undefined && (images.report.length > 0 || !images.complete))
+        context.push(describeImages(images.report, images.complete));
       await input.connection.send(
         agentId,
         input.executionId,
         [...context, input.intent.prompt].join("\n\n"),
         startupTimeoutMs,
+        ...(images === undefined || images.images.length === 0 ? [] : [images.images]),
       );
       return unsubscribe;
     } catch (error) {
       unsubscribe();
       throw error;
     }
+  }
+
+  private async loadImages(
+    input: { executionId: string; intent: LaunchMachineIntent },
+    firstTurn: boolean,
+  ): Promise<LoadedImages | undefined> {
+    const collection = input.intent.images;
+    if (collection === undefined) return undefined;
+    const candidates = firstTurn
+      ? collection.candidates
+      : collection.candidates.filter((candidate) => candidate.origin === "trigger");
+    const download: ImageDownloader =
+      this.imageDownloader?.(input.intent) ??
+      (() => Promise.reject(new ImageUnavailableError("provider_unavailable")));
+    // Downloads run inside the dispatch timeout; leave at least half of it for the daemon.
+    const startupTimeoutMs = input.intent.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
+    const loaded = await loadImages(
+      candidates,
+      download,
+      { executionId: input.executionId },
+      {
+        ...IMAGE_LIMITS,
+        totalTimeoutMs: Math.min(IMAGE_LIMITS.totalTimeoutMs, startupTimeoutMs / 2),
+      },
+    );
+    return { ...loaded, complete: collection.complete };
   }
 
   async control(

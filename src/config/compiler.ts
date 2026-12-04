@@ -207,6 +207,7 @@ const StepSchema = z
     allow_outputs: z.array(AllowOutputSchema).optional(),
     auto_archive: z.boolean().optional(),
     background: z.boolean().optional(),
+    attachments: z.object({ images: z.boolean().optional() }).strict().optional(),
   })
   .strict();
 
@@ -287,6 +288,8 @@ export interface CompiledStep {
   allowOutputs: readonly { type: string; max?: number | undefined; required: boolean }[];
   autoArchive: boolean;
   background: boolean;
+  /** Absent unless images are on, so existing configurations compile to the same hash. */
+  attachments?: { images: true } | undefined;
 }
 
 export type CompiledSteps = readonly CompiledStep[];
@@ -454,6 +457,10 @@ const CompiledStepSchema: z.ZodType<CompiledStep> = z
     ),
     autoArchive: z.boolean(),
     background: z.boolean().default(false),
+    attachments: z
+      .object({ images: z.literal(true) })
+      .strict()
+      .optional(),
   })
   .strict();
 
@@ -663,6 +670,7 @@ function compileStep(
     })),
     autoArchive: step.auto_archive ?? false,
     background: step.background ?? false,
+    ...(step.attachments?.images === true ? { attachments: { images: true as const } } : {}),
   };
 }
 

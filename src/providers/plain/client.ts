@@ -195,6 +195,83 @@ const discussionOriginSchema = discussionSchema
       edges: z.array(z.object({ node: z.object({ id, createdBy: workflowActor }) })),
     }),
   });
+const fileFields = "id fileName fileMimeType fileSize { bytes }";
+const fileSchema = z.object({
+  id,
+  fileName: z.string(),
+  fileMimeType: z.string(),
+  fileSize: z.object({ bytes: z.number().nonnegative() }),
+});
+const filesSchema = z.array(fileSchema).optional();
+const fileMessagesSchema = z.object({
+  edges: z.array(
+    z.object({
+      node: z.object({
+        id,
+        createdAt: z.object({ iso8601: z.string() }),
+        attachments: filesSchema,
+        workspaceFiles: filesSchema,
+      }),
+    }),
+  ),
+  pageInfo: pageInfoSchema,
+});
+const fileTimelineSchema = z.object({
+  edges: z.array(
+    z.object({
+      node: z.object({
+        id,
+        timestamp: z.object({ iso8601: z.string() }),
+        entry: z.object({ noteId: id.optional(), attachments: filesSchema }).nullable().optional(),
+      }),
+    }),
+  ),
+  pageInfo: pageInfoSchema,
+});
+// Every timeline entry type that carries customer-scoped attachments.
+const timelineFileEntries = [
+  "ChatEntry",
+  "EmailEntry",
+  "NoteEntry",
+  "SlackMessageEntry",
+  "SlackReplyEntry",
+  "MSTeamsMessageEntry",
+  "DiscordMessageEntry",
+];
+/** Plain has two file stores, each with its own download mutation. */
+export type PlainFileKind = "attachment" | "workspaceFile";
+const downloadUrlSchema = z.object({ downloadUrl: z.string().min(1) }).nullable();
+const attachmentDownloadSchema = z.object({
+  createAttachmentDownloadUrl: z.object({
+    attachmentDownloadUrl: downloadUrlSchema,
+    attachmentVirusScanResult: z.string().nullable().optional(),
+    error: z.unknown().nullable().optional(),
+  }),
+});
+const workspaceFileDownloadSchema = z.object({
+  createWorkspaceFileDownloadUrl: z.object({
+    workspaceFileDownloadUrl: downloadUrlSchema,
+    error: z.unknown().nullable().optional(),
+  }),
+});
+export interface PlainFile {
+  kind: PlainFileKind;
+  id: string;
+  fileName: string;
+  mimeType: string;
+  bytes: number;
+}
+export interface PlainFileMessage {
+  /** Discussion message ID or thread timeline entry ID, as in the investigation context. */
+  id: string;
+  noteId: string | null;
+  at: string;
+  files: PlainFile[];
+}
+export type PlainDownloadUrl =
+  | { status: "available"; url: string }
+  | { status: "refused" }
+  | { status: "virus_scan"; result: string };
 export interface PlainClient {
   discussionOrigin(id: string): Promise<z.infer<typeof discussionOriginSchema> | null>;
   manualDiscussionWorkflow(
@@ -215,6 +292,13 @@ export interface PlainClient {
   sendDiscussionMessage(id: string, content: string): Promise<void>;
   createNote(threadId: string, customerId: string, content: string): Promise<void>;
   setStatus(id: string, status: "IN_PROGRESS" | "IDLE"): Promise<void>;
+  /** File metadata of the latest 50 discussion messages and thread timeline entries. */
+  messageFiles(input: {
+    discussionId: string | null;
+    threadId: string | null;
+  }): Promise<{ messages: PlainFileMessage[]; complete: boolean }>;
+  /** A short-lived download URL. Hub fetches it; it never reaches the agent or the logs. */
+  fileDownloadUrl(kind: PlainFileKind, fileId: string): Promise<PlainDownloadUrl>;
 }
 
 /** Deliberately exposes no customer reply, impersonation, assignment, or resolution mutations. */
@@ -514,7 +598,113 @@ export function createPlainClient(options: {
         discussionId,
         agentStatus,
       }),
+    async messageFiles({ discussionId, threadId }) {
+      const messages: PlainFileMessage[] = [];
+      let complete = true;
+      if (discussionId !== null) {
+        const data = await query(
+          `query($id: ID!) { discussion(discussionId: $id) { messages(last: 50) {
+          edges { node { id createdAt { iso8601 } attachments { ${fileFields} } workspaceFiles { ${fileFields} } } }
+          pageInfo { hasPreviousPage } } } }`,
+          { id: discussionId },
+        );
+        const page = z
+          .object({ discussion: z.object({ messages: fileMessagesSchema }).nullable() })
+          .parse(data).discussion?.messages;
+        if (page === undefined) throw new Error("plain_discussion_unavailable");
+        complete &&= !page.pageInfo.hasPreviousPage;
+        for (const { node } of page.edges)
+          messages.push({
+            id: node.id,
+            noteId: null,
+            at: node.createdAt.iso8601,
+            files: [
+              ...plainFiles("attachment", node.attachments),
+              ...plainFiles("workspaceFile", node.workspaceFiles),
+            ],
+          });
+      }
+      if (threadId !== null) {
+        const fragments = timelineFileEntries
+          .map(
+            (type) =>
+              `... on ${type} { ${type === "NoteEntry" ? "noteId " : ""}attachments { ${fileFields} } }`,
+          )
+          .join(" ");
+        const data = await query(
+          `query($id: ID!) { thread(threadId: $id) { timelineEntries(last: 50) {
+          edges { node { id timestamp { iso8601 } entry { ${fragments} } } }
+          pageInfo { hasPreviousPage } } } }`,
+          { id: threadId },
+        );
+        const page = z
+          .object({ thread: z.object({ timelineEntries: fileTimelineSchema }).nullable() })
+          .parse(data).thread?.timelineEntries;
+        if (page === undefined) throw new Error("plain_thread_unavailable");
+        complete &&= !page.pageInfo.hasPreviousPage;
+        for (const { node } of page.edges)
+          messages.push({
+            id: node.id,
+            noteId: node.entry?.noteId ?? null,
+            at: node.timestamp.iso8601,
+            files: plainFiles("attachment", node.entry?.attachments),
+          });
+      }
+      return { messages, complete };
+    },
+    async fileDownloadUrl(kind, fileId) {
+      const mutation =
+        kind === "attachment"
+          ? `mutation($input: CreateAttachmentDownloadUrlInput!) { createAttachmentDownloadUrl(input: $input) {
+          attachmentDownloadUrl { downloadUrl } attachmentVirusScanResult error { code } } }`
+          : `mutation($input: CreateWorkspaceFileDownloadUrlInput!) { createWorkspaceFileDownloadUrl(input: $input) {
+          workspaceFileDownloadUrl { downloadUrl } error { code } } }`;
+      let data: unknown;
+      try {
+        data = await query(
+          mutation,
+          kind === "attachment"
+            ? { input: { attachmentId: fileId } }
+            : { input: { workspaceFileId: fileId } },
+        );
+      } catch {
+        // A key without attachment:download gets a GraphQL error; it must not end the run.
+        return { status: "refused" };
+      }
+      const output =
+        kind === "attachment"
+          ? attachmentDownloadSchema
+              .transform(({ createAttachmentDownloadUrl: value }) => ({
+                url: value.attachmentDownloadUrl?.downloadUrl,
+                scan: value.attachmentVirusScanResult ?? null,
+                error: value.error ?? null,
+              }))
+              .parse(data)
+          : workspaceFileDownloadSchema
+              .transform(({ createWorkspaceFileDownloadUrl: value }) => ({
+                url: value.workspaceFileDownloadUrl?.downloadUrl,
+                scan: null,
+                error: value.error ?? null,
+              }))
+              .parse(data);
+      if (output.error !== null) return { status: "refused" };
+      // Null means the workspace has no virus scanning. Only a clean result is downloaded.
+      if (output.scan !== null && output.scan !== "CLEAN")
+        return { status: "virus_scan", result: output.scan };
+      const url = output.url;
+      return url === undefined ? { status: "refused" } : { status: "available", url };
+    },
   };
+}
+
+function plainFiles(kind: PlainFileKind, files: z.infer<typeof filesSchema>): PlainFile[] {
+  return (files ?? []).map((file) => ({
+    kind,
+    id: file.id,
+    fileName: file.fileName,
+    mimeType: file.fileMimeType,
+    bytes: file.fileSize.bytes,
+  }));
 }
 
 function accountProject(fields: z.infer<typeof accountFieldSchema>[]): AccountProject {

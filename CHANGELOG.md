@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Opt-in images for agents: with `run.attachments.images: true` (or `attachments: { images: true }` on a workflow step), Hub downloads the png, jpeg, gif, and webp images of a Slack mention, direct message, or thread, or of a Plain discussion and thread timeline, and sends them to the agent with the prompt. At most 5 images, each up to 5 MB and 15 MB in total; a continuation turn carries only its own message's images. An image Hub skips or cannot download is listed with its status and never fails the run. Plain needs the API key permission `attachment:download` and downloads only files with a clean virus scan. See `docs/agent-images.md`.
+
+### Upgrade notes
+
+- No migrations and no required settings. Triggers without the option send the same messages as before.
+
 ## 0.12.0-pickitoo.3 - 2026-12-04
 
 ### Fixed

@@ -1697,6 +1697,18 @@ export class DaemonDispatchLifecycle {
       this.options.publicBaseUrl,
       this.executionCapabilities,
       () => this.now(),
+      (intent) => {
+        const provider = this.findProviderForTriggerContext(intent.triggerContext);
+        if (provider?.loadImage === undefined) return undefined;
+        const launch = {
+          organizationId: intent.organizationId,
+          triggerContext: intent.triggerContext,
+        };
+        return async (candidate) => {
+          if (provider.loadImage === undefined) throw new Error("image download unavailable");
+          return provider.loadImage(candidate, launch);
+        };
+      },
     );
   }
 

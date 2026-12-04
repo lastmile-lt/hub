@@ -56,6 +56,9 @@ The run block also controls the execution workspace:
   `backgroundWorkspaces` support ignore it: the run proceeds with a visible workspace.
   Changing this setting for an existing continuation requires a new agent or a different
   continuation key.
+- `run.attachments.images` defaults to `false`. Set it to `true` to send the png, jpeg, gif, and
+  webp images of a Slack or Plain conversation to the agent with the prompt. See
+  [Images in agent prompts](agent-images.md).
 
 The persisted recurrence has three fields: `start` is a quoted local date-time with seconds and
 no offset; `timezone` gives that clock's IANA timezone; `rule` is one RFC 5545 RRULE value, without

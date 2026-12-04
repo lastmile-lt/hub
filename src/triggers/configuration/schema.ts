@@ -124,6 +124,11 @@ export const TriggerRunSchema = z
     outputs: z.record(z.string().regex(EVENT_NAME), TriggerOutputSchema).optional(),
     auto_archive: z.boolean().default(true),
     background: z.boolean().default(false),
+    /** Opt-in: send the conversation's images to the agent with the prompt. */
+    attachments: z
+      .object({ images: z.boolean().default(false) })
+      .strict()
+      .optional(),
   })
   .strict();
 

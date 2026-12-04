@@ -85,6 +85,7 @@ export function compileTriggerDocument(yaml: string): CompiledTriggerDocument {
           ...(allowOutputs.length === 0 ? {} : { allow_outputs: allowOutputs }),
           auto_archive: authored.run.auto_archive,
           background: authored.run.background,
+          ...stepAttachments(authored.run),
         },
       ],
     };
@@ -126,6 +127,11 @@ export function compileTriggerDocument(yaml: string): CompiledTriggerDocument {
     ),
     authoredHash: createHash("sha256").update(yaml).digest("hex"),
   };
+}
+
+/** Only an enabled option reaches the step, so other triggers compile exactly as before. */
+function stepAttachments(run: TriggerDocument["run"]): Pick<AuthoredStep, "attachments"> {
+  return run.attachments?.images === true ? { attachments: { images: true } } : {};
 }
 
 function withEventDefaults(trigger: CompiledTrigger, instructions: string): CompiledTrigger {

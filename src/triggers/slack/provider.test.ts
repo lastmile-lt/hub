@@ -659,6 +659,98 @@ describe("Slack Phase 1 trigger provider", () => {
     }
   });
 
+  it("lists the mention's images first, then the thread's newest first, and downloads them through the resolver", async () => {
+    const database = createMemoryDatabase();
+    const { project, revision, store } = await createActiveProjectConfiguration(
+      database,
+      configuration(),
+      { organizationId: "org-1" },
+    );
+    const file = (id: string, filename: string, contentType: string | null) => ({
+      id,
+      filename,
+      contentType,
+      size: 42,
+    });
+    const downloads: unknown[] = [];
+    class DownloadingSlackClient extends RecordingSlackClient {
+      downloadAttachment(input: { organizationId: string; teamId: string; fileId: string }) {
+        downloads.push(input);
+        return Promise.resolve(new Response("image bytes"));
+      }
+    }
+    const message = (ts: string, attachments: SlackThreadMessage["attachments"]) => ({
+      ts,
+      createdAt: "2023-11-14T22:13:19.000Z",
+      content: "",
+      author: { id: "U2" },
+      attachments,
+    });
+    for (const failThreadRead of [false, true]) {
+      const client = new DownloadingSlackClient({
+        failThreadRead,
+        threadMessages: [
+          message("1700000000.000000", [file("F_old", "old.png", "image/png")]),
+          message("1700000000.000000", [
+            file("F_doc", "spec.pdf", "application/pdf"),
+            file("F_new", "new.webp", "image/webp"),
+          ]),
+        ],
+      });
+      const provider = createSlackTriggerProvider({
+        configurationStoreForProject: () => store,
+        botUserIdForWorkspace: () => Promise.resolve("UBOT"),
+        client,
+      });
+      const base = external(project.id, revision.id);
+      const match = (
+        await provider.match({
+          ...base,
+          connectionId: "22222222-2222-4222-8222-222222222222",
+          payload: {
+            ...base.payload,
+            attachments: [
+              file("F_trigger", "IMG_1.JPG", null),
+              file("F_text", "notes.txt", "text/plain"),
+            ],
+          },
+        })
+      )[0];
+      if (!isAcceptedTriggerProviderMatch(match)) throw new Error("expected accepted match");
+      const collection = await provider.materializeImages!({
+        images: true,
+        executionId: "execution-slack-images",
+        organizationId: "org-1",
+        projectId: project.id,
+        providerEventReceiptId: "11111111-1111-4111-8111-111111111119",
+        triggerContext: match.triggerContext,
+      });
+      assert.equal(collection.complete, !failThreadRead);
+      assert.deepEqual(
+        collection.candidates.map(({ id, origin, locator }) => [id, origin, locator]),
+        [
+          ["F_trigger", "trigger", { teamId: "T1", fileId: "F_trigger" }],
+          ...(failThreadRead
+            ? []
+            : [
+                ["F_new", "history", { teamId: "T1", fileId: "F_new" }],
+                ["F_old", "history", { teamId: "T1", fileId: "F_old" }],
+              ]),
+        ],
+      );
+      assert.equal(JSON.stringify(collection).includes("http"), false);
+      const response = await provider.loadImage!(collection.candidates[0]!, {
+        organizationId: "org-1",
+        triggerContext: match.triggerContext,
+      });
+      assert.equal(await response.text(), "image bytes");
+    }
+    assert.deepEqual(downloads, [
+      { organizationId: "org-1", teamId: "T1", fileId: "F_trigger" },
+      { organizationId: "org-1", teamId: "T1", fileId: "F_trigger" },
+    ]);
+  });
+
   it("distinguishes an unavailable Slack thread from an empty hydrated thread", async () => {
     const database = createMemoryDatabase();
     const { project, revision, store } = await createActiveProjectConfiguration(

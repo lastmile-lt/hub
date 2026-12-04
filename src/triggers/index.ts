@@ -3,6 +3,7 @@ import type { JsonValue } from "../config/compiler.js";
 import type { WorktreeTarget } from "../config/index.js";
 import type { InvocationParseResult } from "./invocation.js";
 import type { ProviderEventDropReasonCode } from "./drop-reason.js";
+import type { ImageCandidate, ImageCollection } from "../attachments/images.js";
 
 export interface ExternalTrigger {
   providerEventReceiptId: string;
@@ -124,6 +125,8 @@ export interface MaterializedTriggerLaunch {
 }
 
 export interface TriggerContextMaterialization<TriggerContext = unknown> {
+  /** True when the step sends the conversation's images with the prompt. */
+  images?: boolean;
   executionId: string;
   organizationId: string;
   projectId: string;
@@ -151,6 +154,15 @@ export interface TriggerProvider<
   materializeContext?(
     launch: TriggerContextMaterialization<TriggerContext>,
   ): Promise<MaterializedContext>;
+  /** Lists the images of the triggering message, then earlier ones newest first. */
+  materializeImages?(
+    launch: TriggerContextMaterialization<TriggerContext>,
+  ): Promise<ImageCollection>;
+  /** Downloads one image listed by `materializeImages`; the response body is the image. */
+  loadImage?(
+    candidate: ImageCandidate,
+    launch: { organizationId: string; triggerContext: TriggerContext },
+  ): Promise<Response>;
   onDispatchAccepted?(
     triggerContext: TriggerContext,
     outputContext: OutputContext,

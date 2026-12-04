@@ -9,7 +9,9 @@ import type {
 } from "../../triggers/index.js";
 import { matchesInputFilters, parseInvocation } from "../../triggers/invocation.js";
 import type { OutputExecutor, OutputToolDefinition } from "../../execution-capabilities/outputs.js";
-import type { PlainClient, PlainDiscussion, PlainThread } from "./client.js";
+import type { PlainClient, PlainDiscussion, PlainFileMessage, PlainThread } from "./client.js";
+import { createPlainAttachmentResolver } from "./attachments.js";
+import { isSupportedImage, type ImageCandidate } from "../../attachments/images.js";
 import type { PlainAccountMapping } from "./config.js";
 import { normalizeDraftMarker, PlainEventSchema, type PlainEvent } from "./events.js";
 
@@ -36,6 +38,7 @@ export interface PlainProviderOptions extends TriggerProviderResources {
 export function createPlainProvider(
   options: PlainProviderOptions,
 ): TriggerProvider<"plain", Context, Output> {
+  const downloadPlainFile = createPlainAttachmentResolver(options.client);
   const stopped = (event: PlainEvent) =>
     options.database.isPlainTurnStopped({
       ...options.binding,
@@ -121,7 +124,7 @@ export function createPlainProvider(
       if (await stopped(triggerContext.event.plain)) throw new Error("stopped_by_user");
       return {};
     },
-    async materializeContext({ triggerContext }) {
+    async materializeContext({ triggerContext, images }) {
       const event = triggerContext.event.plain;
       if (await stopped(event)) throw new Error("stopped_by_user");
       // Read only the triggering discussion and its linked support thread. Customer-authored
@@ -161,11 +164,64 @@ export function createPlainProvider(
               discussion?.messages.pageInfo.hasPreviousPage ||
               thread?.timelineEntries.pageInfo.hasPreviousPage
             ),
-          attachmentContents: "not_loaded",
-          instruction:
-            "Attached file metadata does not include file contents. Ask for relevant text when needed.",
+          ...(images === true
+            ? {
+                attachmentContents: "images_with_prompt",
+                instruction:
+                  "Hub attaches png, jpeg, gif and webp images from this conversation to the prompt message, within its limits, and lists each image's status. Other files are not loaded. Ask for relevant text when needed.",
+              }
+            : {
+                attachmentContents: "not_loaded",
+                instruction:
+                  "Attached file metadata does not include file contents. Ask for relevant text when needed.",
+              }),
         },
       };
+    },
+    async materializeImages({ triggerContext }) {
+      const event = triggerContext.event.plain;
+      if (await stopped(event)) throw new Error("stopped_by_user");
+      const { messages, complete } = await options.client.messageFiles({
+        discussionId: event.discussionId,
+        threadId: event.threadId,
+      });
+      const triggering = (message: PlainFileMessage) =>
+        message.id === event.discussionMessageId ||
+        (event.noteId !== undefined && message.noteId === event.noteId);
+      const cutoff = Date.parse(event.timestamp);
+      const trigger = messages.filter(triggering);
+      // The webhook names the files of the triggering discussion message if the read missed it.
+      if (trigger.length === 0 && event.discussionMessageId !== undefined && event.files.length > 0)
+        trigger.push({
+          id: event.discussionMessageId,
+          noteId: null,
+          at: event.timestamp,
+          files: event.files.map((file) => ({
+            kind: "workspaceFile" as const,
+            id: file.id,
+            fileName: file.fileName,
+            mimeType: file.fileMimeType,
+            bytes: file.fileSizeBytes,
+          })),
+        });
+      const history = messages
+        .filter((message) => !triggering(message) && Date.parse(message.at) <= cutoff)
+        .sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
+      return {
+        candidates: [
+          ...trigger.flatMap((message) => plainImages(message, "trigger")),
+          ...history.flatMap((message) => plainImages(message, "history")),
+        ],
+        complete,
+      };
+    },
+    async loadImage(candidate, launch) {
+      // Plain is bound through the server environment, not an organization connection.
+      return downloadPlainFile({
+        organizationId: launch.organizationId,
+        connectionId: "",
+        locator: candidate.locator,
+      });
     },
     async onAgentExecutionStarted(context) {
       await status(context.event.plain, "IN_PROGRESS");
@@ -193,6 +249,22 @@ export function createPlainProvider(
       await failure(context.event.plain, reason);
     },
   };
+}
+function plainImages(
+  message: PlainFileMessage,
+  origin: ImageCandidate["origin"],
+): ImageCandidate[] {
+  return message.files
+    .filter((file) => isSupportedImage({ filename: file.fileName, contentType: file.mimeType }))
+    .map((file) => ({
+      id: file.id,
+      filename: file.fileName,
+      contentType: file.mimeType,
+      size: file.bytes,
+      message: message.id,
+      origin,
+      locator: { kind: file.kind, id: file.id },
+    }));
 }
 async function resolveMapping(
   { client, mapping }: PlainProviderOptions,

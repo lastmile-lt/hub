@@ -47,6 +47,7 @@ import {
 } from "./expression.js";
 import type { WorktreeTarget } from "../config/index.js";
 import type { Logger } from "pino";
+import type { ImageCollection } from "../attachments/images.js";
 
 const DEFAULT_WAKEUP_LEASE_MS = 30_000;
 const DEFAULT_WORKER_INTERVAL_MS = 250;
@@ -604,6 +605,7 @@ export class DurableWorkflowEngine {
     try {
       return asTriggerContextValue(
         await provider.materializeContext({
+          ...(step.attachments?.images === true ? { images: true } : {}),
           executionId,
           organizationId: run.organizationId,
           projectId: run.projectId,
@@ -666,7 +668,38 @@ export class DurableWorkflowEngine {
     if (durableExecutionId(intent) !== executionId) {
       throw new Error("workflow execution identity changed during context materialization");
     }
-    return { executionId, intent };
+    if (step.attachments?.images !== true) return { executionId, intent };
+    return {
+      executionId,
+      intent: { ...intent, images: await this.materializeStepImages(run, step, executionId) },
+    };
+  }
+
+  /** Lists the conversation's images. A failure never fails the run: the agent is told instead. */
+  private async materializeStepImages(
+    run: AcceptedWorkflowRun,
+    step: CompiledProjectConfiguration["triggers"][number]["steps"][number],
+    executionId: string,
+  ): Promise<ImageCollection> {
+    const provider = providerForTriggerContext(this.options.providers ?? [], run.triggerContext);
+    if (provider?.materializeImages === undefined) return { candidates: [], complete: true };
+    try {
+      return await provider.materializeImages({
+        images: true,
+        executionId,
+        organizationId: run.organizationId,
+        projectId: run.projectId,
+        providerEventReceiptId: run.providerEventReceiptId,
+        triggerContext: run.triggerContext,
+      });
+    } catch (error) {
+      this.report(error, "workflow.images.materialize", {
+        triggerRunId: run.id,
+        stepId: step.id,
+        executionId,
+      });
+      return { candidates: [], complete: false };
+    }
   }
 
   private async failInvalidLaunchIntent(
