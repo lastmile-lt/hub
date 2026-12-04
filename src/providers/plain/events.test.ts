@@ -54,6 +54,23 @@ it("accepts a note mention added by an edit, deduplicates later edits, strips me
   assert.equal(parsed.source, "plain.note");
   assert.equal(parsed.noteId, "n_one");
   assert.equal(parsed.text.trim(), "Investigate");
+  const normalizedText = (markdown: string) =>
+    normalizePlainEvent(
+      {
+        ...event,
+        payload: { ...event.payload, note: { ...event.payload.note, markdown } },
+      },
+      "ws_example",
+      "mu_example",
+    )!.text.trim();
+  assert.equal(
+    normalizedText(String.raw`<@mu_example> \[suggest-reply] Keep \[example]`),
+    String.raw`[suggest-reply] Keep \[example]`,
+  );
+  assert.equal(
+    normalizedText(String.raw`<@mu_example> Please quote \[suggest-reply]`),
+    String.raw`Please quote \[suggest-reply]`,
+  );
   const edited = normalizePlainEvent(
     {
       ...event,

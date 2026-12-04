@@ -11,7 +11,7 @@ import { matchesInputFilters, parseInvocation } from "../../triggers/invocation.
 import type { OutputExecutor, OutputToolDefinition } from "../../execution-capabilities/outputs.js";
 import type { PlainClient, PlainDiscussion, PlainThread } from "./client.js";
 import type { PlainAccountMapping } from "./config.js";
-import { PlainEventSchema, type PlainEvent } from "./events.js";
+import { normalizeDraftMarker, PlainEventSchema, type PlainEvent } from "./events.js";
 
 const outputSchema = z.object({
   provider: z.literal("plain"),
@@ -293,7 +293,7 @@ interface DraftDelivery {
 }
 
 function requestsDraft(event: PlainEvent) {
-  return event.text.trimStart().startsWith("[suggest-reply]");
+  return normalizeDraftMarker(event.text).trimStart().startsWith("[suggest-reply]");
 }
 async function discussionDraftOrigin(client: PlainClient, event: PlainEvent) {
   if (!event.discussionId || !event.discussionMessageId || !event.threadId) return null;
@@ -303,10 +303,21 @@ async function discussionDraftOrigin(client: PlainClient, event: PlainEvent) {
     !origin ||
     !isCurrentDiscussion(origin, event) ||
     origin.thread?.id !== event.threadId ||
-    first?.id !== event.discussionMessageId ||
-    first.createdBy.__typename !== "SystemActor"
+    first?.id !== event.discussionMessageId
   )
     return null;
+  if (first.createdBy.__typename === "UserActor") {
+    // A teammate can launch a workflow or start an ordinary chat. Only the former
+    // has a workflow-authored timeline entry for this exact opening message.
+    const manual = await client.manualDiscussionWorkflow(
+      event.threadId,
+      origin.thread.customer.id,
+      event.discussionId,
+      first.id,
+    );
+    return manual && { customerId: origin.thread.customer.id, workflowId: manual.workflowId };
+  }
+  if (first.createdBy.__typename !== "SystemActor") return null;
   return {
     customerId: origin.thread.customer.id,
     workflowId: first.createdBy.workflow?.id ?? origin.createdBy.workflow?.id ?? null,

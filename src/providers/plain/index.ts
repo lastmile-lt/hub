@@ -79,6 +79,10 @@ export async function createPlainRegistration(options: {
       requireVerified();
       return client.discussionOrigin(id);
     },
+    manualDiscussionWorkflow: (...args) => {
+      requireVerified();
+      return client.manualDiscussionWorkflow(...args);
+    },
     sourceWorkflow: (...args) => {
       requireVerified();
       return client.sourceWorkflow(...args);

@@ -78,6 +78,11 @@ export const PlainEventSchema = z.object({
 });
 export type PlainEvent = z.infer<typeof PlainEventSchema>;
 
+// Plain may escape the opening bracket when serializing a visible marker as Markdown.
+export function normalizeDraftMarker(text: string): string {
+  return text.replace(/^(\s*)\\\[suggest-reply\\?\]/u, "$1[suggest-reply]");
+}
+
 /** Parse only signed bodies. Headers are not authoritative routing evidence. */
 export function normalizePlainEvent(
   body: unknown,
@@ -104,7 +109,7 @@ export function normalizePlainEvent(
       conversationKey: key(workspaceId, agentId, "discussion", p.discussion.id),
       timestamp: p.message.createdAt,
       actorId: actorId(p.message.createdBy),
-      text: p.message.markdown,
+      text: normalizeDraftMarker(p.message.markdown),
       discussionId: p.discussion.id,
       threadId: p.discussion.threadId,
       customerId: null,
@@ -147,7 +152,9 @@ export function normalizePlainEvent(
       conversationKey: key(workspaceId, agentId, "thread", p.thread.id),
       timestamp: p.note.updatedAt,
       actorId: actorId(p.note.updatedBy),
-      text: (p.note.markdown ?? p.note.text).replace(/<@(?:mu|u)_[^>]+>/gu, ""),
+      text: normalizeDraftMarker(
+        (p.note.markdown ?? p.note.text).replace(/<@(?:mu|u)_[^>]+>/gu, ""),
+      ),
       discussionId: null,
       threadId: p.thread.id,
       customerId: p.thread.customer.id,

@@ -1,5 +1,6 @@
 import { readBoundedRequestBody } from "../../http/request-body.js";
 import { z } from "zod";
+import { normalizeDraftMarker } from "./events.js";
 
 const id = z.string().min(1);
 const pageInfoSchema = z.object({ hasPreviousPage: z.boolean() });
@@ -158,6 +159,29 @@ const executionPage = z.object({
   }),
 });
 
+const discussionTimelinePage = z.object({
+  thread: z
+    .object({
+      id,
+      customer: z.object({ id }),
+      timelineEntries: z.object({
+        edges: z.array(
+          z.object({
+            node: z.object({
+              entry: z.object({ threadDiscussionId: id, threadDiscussionMessageId: id }),
+              actor: z.object({
+                __typename: z.string(),
+                systemId: id.optional(),
+                workflow: z.object({ id }).nullable().optional(),
+              }),
+            }),
+          }),
+        ),
+        pageInfo: z.object({ hasPreviousPage: z.boolean(), startCursor: id.nullable() }),
+      }),
+    })
+    .nullable(),
+});
 const workflowActor = z.object({
   __typename: z.string(),
   workflow: z.object({ id }).nullable().optional(),
@@ -173,6 +197,12 @@ const discussionOriginSchema = discussionSchema
   });
 export interface PlainClient {
   discussionOrigin(id: string): Promise<z.infer<typeof discussionOriginSchema> | null>;
+  manualDiscussionWorkflow(
+    threadId: string,
+    customerId: string,
+    discussionId: string,
+    messageId: string,
+  ): Promise<{ workflowId: string | null } | null>;
   sourceWorkflow(threadId: string, customerId: string, noteId: string): Promise<string | null>;
   workflowCoversMessage(threadId: string, workflowId: string, since: number): Promise<boolean>;
   triggerWorkflow(threadId: string, workflowId: string, agentId: string): Promise<void>;
@@ -248,6 +278,46 @@ export function createPlainClient(options: {
         { id: discussionId },
       );
       return z.object({ discussion: discussionOriginSchema.nullable() }).parse(result).discussion;
+    },
+    async manualDiscussionWorkflow(threadId, customerId, discussionId, messageId) {
+      let before: string | null = null;
+      do {
+        const { thread } = discussionTimelinePage.parse(
+          await query(
+            `query($id: ID!, $before: String) {
+            thread(threadId: $id) { id customer { id }
+              timelineEntries(filters: { entryTypes: [THREAD_DISCUSSION_MESSAGE] }, last: 50, before: $before) {
+                edges { node { entry { ... on ThreadDiscussionMessageEntry { threadDiscussionId threadDiscussionMessageId } }
+                  actor { __typename ... on SystemActor { systemId workflow { id } } } } }
+                pageInfo { hasPreviousPage startCursor }
+              }
+            }
+          }`,
+            { id: threadId, before },
+          ),
+        );
+        if (thread?.id !== threadId || thread.customer.id !== customerId) return null;
+        const { edges, pageInfo } = thread.timelineEntries;
+        const match = edges.find(
+          ({ node: { entry } }) =>
+            entry.threadDiscussionId === discussionId &&
+            entry.threadDiscussionMessageId === messageId,
+        );
+        if (match) {
+          const { actor } = match.node;
+          if (
+            actor.__typename !== "SystemActor" ||
+            (!actor.workflow && actor.systemId !== "workflow_sidekick_discussion_handler")
+          )
+            return null;
+          return { workflowId: actor.workflow?.id ?? null };
+        }
+        if (!pageInfo.hasPreviousPage) return null;
+        if (!pageInfo.startCursor || pageInfo.startCursor === before)
+          throw new Error("plain_invalid_cursor");
+        before = pageInfo.startCursor;
+      } while (before);
+      return null;
     },
     async sourceWorkflow(threadId, customerId, noteId) {
       // The signed note ID binds the request to its author. Never take a workflow ID from note text.
@@ -355,7 +425,9 @@ export function createPlainClient(options: {
               agentMachineUserId: z.literal(agentId),
               markdownContent: z
                 .string()
-                .refine((value) => value.trimStart().startsWith("[suggest-reply]")),
+                .refine((value) =>
+                  normalizeDraftMarker(value).trimStart().startsWith("[suggest-reply]"),
+                ),
             }),
           ])
           .safeParse(JSON.parse(step.payload)).success

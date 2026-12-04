@@ -371,3 +371,72 @@ it.each(["add_note", "start_sidekick_discussion", "wrong_agent", "unmarked", "se
     assert.deepEqual(ops, expected);
   },
 );
+
+describe("manual discussion provenance", () => {
+  const author = {
+    __typename: "SystemActor",
+    systemId: "workflow_sidekick_discussion_handler",
+    workflow: null,
+  };
+  function clientFor(actor: object, recordedCustomer = "customer") {
+    return createPlainClient({
+      apiKey: "test",
+      fetch: async (_url, init) => {
+        assert.ok(typeof init?.body === "string");
+        const { query, variables } = z
+          .object({
+            query: z.string(),
+            variables: z.object({ id: z.string(), before: z.string().nullable() }),
+          })
+          .parse(JSON.parse(init.body));
+        assert.match(query, /entryTypes: \[THREAD_DISCUSSION_MESSAGE\]/u);
+        assert.equal(variables.id, "thread");
+        const earlier = variables.before === "older";
+        const entry = {
+          threadDiscussionId: earlier ? "discussion" : "another",
+          threadDiscussionMessageId: "opening",
+        };
+        return Response.json({
+          data: {
+            thread: {
+              id: "thread",
+              customer: { id: recordedCustomer },
+              timelineEntries: {
+                edges: [{ node: { entry, actor } }],
+                pageInfo: { hasPreviousPage: !earlier, startCursor: earlier ? null : "older" },
+              },
+            },
+          },
+        });
+      },
+    });
+  }
+  it("finds the exact opening message across pages and allows a verified launch without a workflow ID", async () => {
+    assert.deepEqual(
+      await clientFor(author).manualDiscussionWorkflow(
+        "thread",
+        "customer",
+        "discussion",
+        "opening",
+      ),
+      { workflowId: null },
+    );
+    assert.deepEqual(
+      await clientFor({ ...author, workflow: { id: "wf" } }).manualDiscussionWorkflow(
+        "thread",
+        "customer",
+        "discussion",
+        "opening",
+      ),
+      { workflowId: "wf" },
+    );
+  });
+  it("rejects a wrong customer, different message, or an author without workflow provenance", async () => {
+    const lookup = (actor: object, customer = "customer", message = "opening") =>
+      clientFor(actor).manualDiscussionWorkflow("thread", customer, "discussion", message);
+    assert.equal(await lookup(author, "different"), null);
+    assert.equal(await lookup(author, "customer", "later"), null);
+    assert.equal(await lookup({ __typename: "UserActor" }), null);
+    assert.equal(await lookup({ ...author, systemId: "unrelated" }), null);
+  });
+});

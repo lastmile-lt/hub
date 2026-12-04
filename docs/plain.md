@@ -131,7 +131,7 @@ Future customer-facing support should use a separate agent identity and explicit
 
 For a quiet timeline, use **Start Agent discussion**, select the connected agent, and start the first
 message with `[suggest-reply]`. Put the full investigation instructions in this message. Hub
-verifies the opening system message, agent and linked thread, then posts the findings in one
+verifies the opening message, agent and linked thread. For a manually launched workflow, Hub checks the workflow author on the matching thread timeline entry. Hub then posts the findings in one
 internal thread note and offers the customer wording in the composer. If the composer write
 fails or the same message already has a suggestion from this agent, the note includes the current draft. Ordinary discussion messages and teammate
 follow-ups continue in the discussion. Standalone discussions have no thread to publish to.
