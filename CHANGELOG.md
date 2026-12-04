@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.12.0-pickitoo.3 - 2026-12-04
+
+### Fixed
+
+- Plain: a `[suggest-reply]` marker that Plain's editor escaped as `\[suggest-reply]` at the start of a note or discussion now opts the run into composer drafts, like the plain marker. ([#12](https://github.com/lastmile-lt/hub/pull/12))
+- Plain: a discussion started by a manually run workflow is recognised as a workflow discussion after Hub checks its opening timeline entry, so its findings and draft go to the thread note and composer. Missing or mismatched evidence keeps it an ordinary discussion. ([#12](https://github.com/lastmile-lt/hub/pull/12))
+
+### Upgrade notes
+
+- No migrations, settings or new Plain key permissions.
+
 ## 0.12.0-pickitoo.2 - 2026-12-04
 
 ### Added
