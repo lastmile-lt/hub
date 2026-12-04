@@ -127,6 +127,14 @@ export async function createPlainRegistration(options: {
       requireVerified();
       return client.setStatus(id, status);
     },
+    messageFiles: (input) => {
+      requireVerified();
+      return client.messageFiles(input);
+    },
+    fileDownloadUrl: (kind, id) => {
+      requireVerified();
+      return client.fileDownloadUrl(kind, id);
+    },
   };
   const replyOptions = {
     database,

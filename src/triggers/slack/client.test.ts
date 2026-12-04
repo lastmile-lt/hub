@@ -436,6 +436,33 @@ describe("Slack Web API client", () => {
     ]);
   });
 
+  it("aborts the file download when the caller's signal aborts", async () => {
+    let downloadSignal: AbortSignal | undefined;
+    const client = createSlackBotClient({
+      tokenForWorkspace: () => Promise.resolve("xoxb-secret"),
+      fetch: async (input, init) => {
+        if (requestUrl(input).startsWith("https://slack.com/api/files.info?"))
+          return Response.json({
+            ok: true,
+            file: { id: "F1", url_private_download: "https://files.slack.com/F1/image.png" },
+          });
+        downloadSignal = init?.signal ?? undefined;
+        return new Response("partial");
+      },
+    });
+    const controller = new AbortController();
+
+    await client.downloadAttachment!({
+      organizationId: "org-1",
+      teamId: "T1",
+      fileId: "F1",
+      signal: controller.signal,
+    });
+    assert.equal(downloadSignal?.aborted, false);
+    controller.abort();
+    assert.equal(downloadSignal?.aborted, true);
+  });
+
   it("throws SlackApiError with Slack's error code when files.info fails", async () => {
     const client = createSlackBotClient({
       tokenForWorkspace: () => Promise.resolve("xoxb-secret"),

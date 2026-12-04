@@ -418,3 +418,38 @@ it("applies the continuation default when reading old trigger revisions without 
   });
   assert.deepEqual(migratedLegacy, legacy);
 });
+
+describe("trigger image opt-in", () => {
+  const document = (attachments: string) => `
+name: support
+on:
+  slack.mention:
+    filters:
+      from_users: ["*"]
+run:
+  target:
+    daemon: devbox
+    cwd: /workspace/company
+  agent:
+    provider: codex
+  prompt: Look at this.${attachments}
+`;
+
+  it("compiles run.attachments.images into the step, and leaves other triggers unchanged", () => {
+    const opted = compileTriggerDocument(document("\n  attachments:\n    images: true"));
+    assert.deepEqual(opted.events[0]?.steps[0]?.attachments, { images: true });
+    const plain = compileTriggerDocument(document(""));
+    const off = compileTriggerDocument(document("\n  attachments:\n    images: false"));
+    for (const compiled of [plain, off]) {
+      assert.equal("attachments" in compiled.events[0]!.steps[0]!, false);
+      assert.deepEqual(compiled.events, plain.events);
+    }
+  });
+
+  it("rejects unknown attachment options", () => {
+    assert.throws(
+      () => compileTriggerDocument(document("\n  attachments:\n    videos: true")),
+      TriggerDocumentError,
+    );
+  });
+});

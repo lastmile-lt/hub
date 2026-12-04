@@ -5,6 +5,8 @@ import type {
   AttachmentDescriptor,
 } from "../../attachments/capabilities.js";
 import { reportFailure } from "../../failures/index.js";
+import { isSupportedImage, type ImageCandidate } from "../../attachments/images.js";
+import { createSlackAttachmentResolver } from "./attachments.js";
 import { agentFailureNotice, missingBillingUrl } from "../failure-notice.js";
 import {
   type TriggerProvider,
@@ -117,6 +119,7 @@ export function createSlackTriggerProvider(options: {
   attachments?: AttachmentCapabilityRegistry;
   billingUrlForOrganization?: (organizationId: string) => Promise<string>;
 }): TriggerProvider<"slack", SlackTriggerContext, SlackOutputContext, SlackMaterializedContext> {
+  const downloadSlackAttachment = createSlackAttachmentResolver(options.client);
   return {
     name: "slack",
     eventNames: ["slack.mention", "slack.direct_message"],
@@ -311,6 +314,53 @@ export function createSlackTriggerProvider(options: {
         },
       };
     },
+    async materializeImages(launch) {
+      const slack = launch.triggerContext.event.slack;
+      const teamId = slack.team.id;
+      const candidates: ImageCandidate[] = slackImages(
+        slack.trigger_message.attachments.map((attachment) => ({
+          id: attachment.id,
+          filename: attachment.filename,
+          contentType: attachment.content_type,
+          size: attachment.size,
+        })),
+        slack.trigger_message.ts,
+        "trigger",
+        teamId,
+      );
+      const locator = slack.trigger_thread_context;
+      if (locator.status === "not_applicable") return { candidates, complete: true };
+      if (options.client.readThreadMessages === undefined) return { candidates, complete: false };
+      let history;
+      try {
+        history = await options.client.readThreadMessages({
+          organizationId: launch.organizationId,
+          teamId,
+          channelId: locator.channel.id,
+          threadTs: locator.thread.ts,
+          beforeTs: locator.before.ts,
+        });
+      } catch (error) {
+        reportFailure(
+          error,
+          { operation: "slack.thread.images", component: "triggers", provider: "slack" },
+          { diagnostic: { teamId, channelId: locator.channel.id } },
+        );
+        return { candidates, complete: false };
+      }
+      // Newest first, so the caps keep the images closest to the request.
+      for (const message of history.messages.toReversed())
+        candidates.push(...slackImages(message.attachments, message.ts, "history", teamId));
+      return { candidates, complete: history.complete };
+    },
+    async loadImage(candidate, launch, signal) {
+      return downloadSlackAttachment({
+        organizationId: launch.organizationId,
+        connectionId: launch.triggerContext.event.slack.connection_id ?? "",
+        locator: candidate.locator,
+        signal,
+      });
+    },
     async onDispatchAccepted(context, _outputContext, reactionState) {
       if (slackReactionPhase(reactionState) !== undefined) return reactionState;
       await addReactionSafely(options.client, context.target, "eyes");
@@ -492,6 +542,25 @@ async function registerAttachments(
     ),
   );
   return references.map((reference) => attachments.materialize(reference, executionId));
+}
+
+function slackImages(
+  files: SlackThreadMessage["attachments"],
+  message: string,
+  origin: ImageCandidate["origin"],
+  teamId: string,
+): ImageCandidate[] {
+  return files
+    .filter((file) => isSupportedImage(file))
+    .map((file) => ({
+      id: file.id,
+      filename: file.filename,
+      contentType: file.contentType,
+      size: file.size,
+      message,
+      origin,
+      locator: { teamId, fileId: file.id },
+    }));
 }
 
 async function replaceReaction(

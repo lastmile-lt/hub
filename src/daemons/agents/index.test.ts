@@ -446,3 +446,25 @@ test("propagates a rejected fallback without a third create request", async () =
   await expect(agents.create("key", launchWithPolicy)).rejects.toThrow(unsupportedPolicy);
   expect(requests).toHaveLength(2);
 });
+
+test("a message without images is the same request as before images existed; images ride along when given", async () => {
+  const requests: Record<string, unknown>[] = [];
+  const agents = connect(requests);
+  await agents.send("agent", "plain-message", "hello");
+  await agents.send("agent", "no-images", "hello", undefined, []);
+  const image = { data: "iVBORw0KGgo=", mimeType: "image/png" };
+  await agents.send("agent", "with-images", "hello", undefined, [image]);
+  const withoutRequestId = (request: Record<string, unknown>) =>
+    Object.fromEntries(Object.entries(request).filter(([key]) => key !== "requestId"));
+  expect(JSON.stringify(withoutRequestId(requests[0]!))).toBe(
+    JSON.stringify({
+      type: "send_agent_message_request",
+      agentId: "agent",
+      messageId: "plain-message",
+      text: "hello",
+      activeTurnBehavior: "steer",
+    }),
+  );
+  expect(requests[1]).not.toHaveProperty("images");
+  expect(requests[2]).toMatchObject({ messageId: "with-images", text: "hello", images: [image] });
+});

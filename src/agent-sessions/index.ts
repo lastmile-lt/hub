@@ -8,7 +8,11 @@ import {
   type LaunchMachineIntent,
 } from "../dispatcher/launch-machine-intent.js";
 import type { DaemonCreateAgentOptions } from "../daemons/protocol.js";
-import type { AgentConnection, AgentEvent } from "../daemons/agents/index.js";
+import {
+  DaemonAgentError,
+  type AgentConnection,
+  type AgentEvent,
+} from "../daemons/agents/index.js";
 import {
   executionToolDefinitions,
   type OutputExecutorRegistry,
@@ -18,6 +22,21 @@ import {
   hashAgentExecutionCompletionToken,
 } from "../agent-executions/completion-token.js";
 import type { AgentSessionAction, AgentSessionRecord } from "./types.js";
+import {
+  describeImages,
+  IMAGE_LIMITS,
+  ImageUnavailableError,
+  loadImages,
+  type AgentImage,
+  type ImageDownloader,
+  type ImageReport,
+} from "../attachments/images.js";
+
+interface LoadedImages {
+  images: AgentImage[];
+  report: ImageReport[];
+  complete: boolean;
+}
 export type { AgentSessionRecord, AgentSessionAction } from "./types.js";
 
 export class AgentSessionError extends Error {}
@@ -30,6 +49,8 @@ export class AgentSessions {
     private readonly publicBaseUrl: string,
     private readonly outputs: OutputExecutorRegistry,
     private readonly now: () => number = Date.now,
+    /** Downloads an intent's images through its trigger provider; absent when none can. */
+    private readonly imageDownloader?: (intent: LaunchMachineIntent) => ImageDownloader | undefined,
   ) {}
 
   async dispatch(input: {
@@ -77,6 +98,17 @@ export class AgentSessions {
       !storedSession || (await isFinishedCredentialedSession(storedSession))
         ? await input.createOptions()
         : undefined;
+    // Downloads must not hold the session lock. A new agent gets the conversation's images; a
+    // continuation already saw the earlier ones and gets only those of its own message. A retried
+    // dispatch of the execution that created the agent still sends that agent's first message.
+    const images = await this.loadImages(
+      input,
+      incoming,
+      storedSession === undefined ||
+        storedSession.agentId === null ||
+        options !== undefined ||
+        incoming.agentSessionAction === "created",
+    );
     const dispatched = await this.database.withAdvisoryLock(`agent-session:${lockId}`, async () => {
       const tools = executionToolDefinitions(
         input.intent.outputSchema,
@@ -162,7 +194,7 @@ export class AgentSessions {
         startupTimeoutMs,
       );
       await this.database.attachExecutionToSession(input.executionId, id, action);
-      const unsubscribe = await this.deliver(input, agentId, startupTimeoutMs);
+      const unsubscribe = await this.deliver(input, agentId, startupTimeoutMs, images);
       return { agentId, unsubscribe, action };
     });
     return dispatched ?? this.dispatch(input);
@@ -205,6 +237,7 @@ export class AgentSessions {
     },
     agentId: string,
     startupTimeoutMs: number,
+    images: LoadedImages | undefined,
   ): Promise<() => void> {
     const unsubscribe = await input.connection.watch(agentId, input.onEvent);
     try {
@@ -228,17 +261,78 @@ export class AgentSessions {
           );
         }
       }
-      await input.connection.send(
-        agentId,
-        input.executionId,
-        [...context, input.intent.prompt].join("\n\n"),
-        startupTimeoutMs,
-      );
+      const text = (report: string[]) => [...context, ...report, input.intent.prompt].join("\n\n");
+      const described =
+        images !== undefined && (images.report.length > 0 || !images.complete)
+          ? [describeImages(images.report, images.complete)]
+          : [];
+      if (images === undefined || images.images.length === 0) {
+        await input.connection.send(agentId, input.executionId, text(described), startupTimeoutMs);
+        return unsubscribe;
+      }
+      try {
+        await input.connection.send(
+          agentId,
+          input.executionId,
+          text(described),
+          startupTimeoutMs,
+          images.images,
+        );
+      } catch (error) {
+        // A daemon or provider that refuses the images must not fail the run. A lost response is
+        // not a refusal: the daemon may have accepted the message, and the dispatch retries it.
+        if (!(error instanceof DaemonAgentError)) throw error;
+        const report = images.report.map((entry) =>
+          entry.status === "loaded"
+            ? { ...entry, status: "failed" as const, reason: "delivery_refused" }
+            : entry,
+        );
+        await input.connection.send(
+          agentId,
+          // The daemon may keep the refused message's id; the retry is a different message.
+          `${input.executionId}:without-images`,
+          text([
+            `${describeImages(report, images.complete)}\nThe agent's provider refused the images, so Hub sent this message without them.`,
+          ]),
+          startupTimeoutMs,
+        );
+      }
       return unsubscribe;
     } catch (error) {
       unsubscribe();
       throw error;
     }
+  }
+
+  private async loadImages(
+    input: { executionId: string; intent: LaunchMachineIntent },
+    execution: AgentExecutionRecord,
+    firstTurn: boolean,
+  ): Promise<LoadedImages | undefined> {
+    const collection = input.intent.images;
+    if (collection === undefined) return undefined;
+    const candidates = firstTurn
+      ? collection.candidates
+      : collection.candidates.filter((candidate) => candidate.origin === "trigger");
+    const download: ImageDownloader =
+      this.imageDownloader?.(input.intent) ??
+      (() => Promise.reject(new ImageUnavailableError("provider_unavailable")));
+    // Downloads run inside the dispatch timeout: the startup timeout or the time left to the
+    // execution deadline, whichever is shorter. Leave at least half of it for the daemon.
+    const dispatchTimeoutMs = Math.min(
+      input.intent.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS,
+      (execution.deadlineAt?.getTime() ?? Number.POSITIVE_INFINITY) - this.now(),
+    );
+    const loaded = await loadImages(
+      candidates,
+      download,
+      { executionId: input.executionId },
+      {
+        ...IMAGE_LIMITS,
+        totalTimeoutMs: Math.min(IMAGE_LIMITS.totalTimeoutMs, dispatchTimeoutMs / 2),
+      },
+    );
+    return { ...loaded, complete: collection.complete };
   }
 
   async control(

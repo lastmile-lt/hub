@@ -174,6 +174,117 @@ describe("durable multi-step workflow engine", () => {
     assert.equal(materializedExecutionIds.length, 1);
   });
 
+  it("lists images only for a step that opts in, and a listing failure does not fail the run", async () => {
+    const rawConfiguration = deadlineConfiguration();
+    const triggers = readUnknownArray(rawConfiguration["triggers"]);
+    const trigger = triggers?.[0];
+    if (!isRecord(trigger)) throw new Error("test trigger unavailable");
+    const steps = readUnknownArray(trigger["steps"]);
+    if (steps === undefined || !isRecord(steps[0])) throw new Error("test steps unavailable");
+    Reflect.set(steps[0], "attachments", { images: true });
+    const candidate = {
+      id: "F1",
+      filename: "screen.png",
+      contentType: "image/png",
+      size: 10,
+      message: "1.0",
+      origin: "trigger" as const,
+      locator: { fileId: "F1" },
+    };
+    for (const failing of [false, true]) {
+      const fixture = await workflowFixture({ rawConfiguration });
+      const listed: string[] = [];
+      const intents: LaunchMachineIntent[] = [];
+      const provider = {
+        ...providerMatch(fixture.configuration, fixture.revisionId),
+        async materializeImages(launch) {
+          listed.push(launch.executionId);
+          if (failing) throw new Error("history read failed");
+          return { candidates: [candidate], complete: true };
+        },
+      } satisfies import("../triggers/index.js").TriggerProvider;
+      const { handler, engine } = createDurableWorkflowHandler({
+        database: fixture.database,
+        entitlements: fixture.entitlements,
+        providers: [provider],
+        dispatchLaunchMachineIntent: async (intent) => {
+          intents.push(intent);
+          const execution = await fixture.database.findAgentExecutionByWorkflowStepRunId(
+            intent.workflowStepRunId!,
+          );
+          assert.ok(execution);
+          assert.deepEqual(execution.launchIntent?.images, intent.images);
+          return { execution };
+        },
+      });
+
+      await handler(fixture.trigger("run"));
+      await engine.processAvailable();
+      const run = (
+        await fixture.database.findTriggerRunsByProviderEventReceiptId(
+          fixture.providerEventReceiptId,
+        )
+      )[0]!;
+      const [first] = await fixture.database.listWorkflowStepRunsForTriggerRun(run.id);
+      const execution = await fixture.database.findAgentExecutionByWorkflowStepRunId(first!.id);
+      assert.ok(execution);
+      await fixture.database.completeWorkflowAgentExecution({
+        executionId: execution.id,
+        executionStatus: "succeeded",
+        stepStatus: "succeeded",
+        result: { status: "succeeded" },
+        stepOutput: null,
+        completedByAgent: true,
+      });
+      await engine.processAvailable();
+
+      assert.equal(intents.length, 2);
+      assert.deepEqual(
+        intents[0]?.images,
+        failing ? { candidates: [], complete: false } : { candidates: [candidate], complete: true },
+      );
+      assert.equal(listed.length, 1);
+      assert.equal("images" in intents[1]!, false);
+    }
+  });
+
+  it("ends the run without launching the agent when the person stops it while images are listed", async () => {
+    const rawConfiguration = deadlineConfiguration();
+    const trigger = readUnknownArray(rawConfiguration["triggers"])?.[0];
+    if (!isRecord(trigger)) throw new Error("test trigger unavailable");
+    const steps = readUnknownArray(trigger["steps"]);
+    if (steps === undefined || !isRecord(steps[0])) throw new Error("test steps unavailable");
+    Reflect.set(steps[0], "attachments", { images: true });
+    const fixture = await workflowFixture({ rawConfiguration });
+    const dispatched: LaunchMachineIntent[] = [];
+    const provider = {
+      ...providerMatch(fixture.configuration, fixture.revisionId),
+      async materializeImages() {
+        throw new Error("stopped_by_user");
+      },
+    } satisfies import("../triggers/index.js").TriggerProvider;
+    const { handler, engine } = createDurableWorkflowHandler({
+      database: fixture.database,
+      entitlements: fixture.entitlements,
+      providers: [provider],
+      dispatchLaunchMachineIntent: async (intent) => {
+        dispatched.push(intent);
+        throw new Error("the stopped run must not launch an agent");
+      },
+    });
+
+    await handler(fixture.trigger("run"));
+    await engine.processAvailable();
+    const run = (
+      await fixture.database.findTriggerRunsByProviderEventReceiptId(fixture.providerEventReceiptId)
+    )[0]!;
+    const [step] = await fixture.database.listWorkflowStepRunsForTriggerRun(run.id);
+
+    assert.equal(dispatched.length, 0);
+    assert.equal((await fixture.database.findTriggerRunById(run.id))?.status, "failed");
+    assert.equal(step?.failureReason, "stopped_by_user");
+  });
+
   it("fails an explicit context opt-in when its provider cannot materialize context", async () => {
     const fixture = await workflowFixture({ rawConfiguration: contextOnlyConfiguration() });
     const { handler, engine } = engineFor(fixture, []);

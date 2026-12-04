@@ -14,6 +14,7 @@ export function createSlackAttachmentResolver(client: SlackBotClient): Attachmen
       organizationId: input.organizationId,
       teamId: locator.teamId,
       fileId: locator.fileId,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
     });
   };
 }

@@ -114,6 +114,12 @@ export async function fixture(source: "plain.note" | "plain.discussion" = "plain
     async setStatus(...args) {
       calls.push(["status", ...args]);
     },
+    async messageFiles() {
+      return { messages: [], complete: true };
+    },
+    async fileDownloadUrl() {
+      return { status: "refused" as const };
+    },
   };
   const external = {
     providerEventReceiptId: "00000000-0000-4000-8000-000000000001",

@@ -4,6 +4,7 @@ import type { TriggerAgentConfig } from "../triggers/index.js";
 import type { WorktreeTarget } from "../config/index.js";
 import type { JsonValue } from "../config/compiler.js";
 import type { CompiledGitHubAuthority } from "../config/github-authority.js";
+import type { ImageCollection } from "../attachments/images.js";
 
 export const DEFAULT_STARTUP_TIMEOUT_MS = 120_000;
 
@@ -46,6 +47,8 @@ export interface LaunchMachineIntent {
   configurationRevisionId: string;
   deadlineAt?: Date;
   hubConfig: unknown;
+  /** Present only when the step opts in to images: what to download when the prompt is sent. */
+  images?: ImageCollection;
 }
 
 export function buildLaunchMachineIntent(input: {
