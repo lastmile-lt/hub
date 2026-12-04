@@ -2,7 +2,7 @@ import { readBoundedRequestBody } from "../../http/request-body.js";
 import { z } from "zod";
 
 const id = z.string().min(1);
-const pageInfo = z.object({ hasPreviousPage: z.boolean() });
+const pageInfoSchema = z.object({ hasPreviousPage: z.boolean() });
 const identitySchema = z.object({
   myMachineUser: z.object({ id }).nullable(),
   myWorkspace: z.object({ id }).nullable(),
@@ -24,7 +24,7 @@ const discussionSchema = z.object({
         }),
       }),
     ),
-    pageInfo,
+    pageInfo: pageInfoSchema,
   }),
 });
 const accountFieldSchema = z.object({
@@ -40,6 +40,23 @@ const accountSchema = z
     ...account,
     gcpProject: accountProject(accountFields),
   }));
+const membershipCustomerSchema = z.object({
+  customer: z
+    .object({
+      id,
+      accountMemberships: z.object({
+        edges: z.array(z.object({ node: z.object({ account: accountSchema }) })),
+        pageInfo: z.object({ hasNextPage: z.boolean() }),
+      }),
+    })
+    .nullable(),
+});
+const accountSelection = `id name accountFields {
+  externalFieldId value { __typename ... on AccountFieldStringValue { stringValue } }
+}`;
+export type PlainMembership =
+  | { status: "sole"; account: z.infer<typeof accountSchema> }
+  | { status: "none" | "multiple" | "unavailable" };
 const threadSchema = z.object({
   id,
   title: z.string(),
@@ -54,20 +71,117 @@ const threadSchema = z.object({
       z.object({
         node: z.object({
           id,
+          actor: z.object({ __typename: z.string() }).optional(),
+          entry: z.object({ __typename: z.string() }).optional(),
           llmText: z.string().nullable(),
           timestamp: z.object({ iso8601: z.string() }),
         }),
       }),
     ),
-    pageInfo,
+    pageInfo: pageInfoSchema,
   }),
 });
 export type PlainDiscussion = z.infer<typeof discussionSchema>;
 export type PlainThread = z.infer<typeof threadSchema>;
+const draftStateSchema = z.object({
+  thread: z
+    .object({
+      id,
+      status: z.string(),
+      customer: z.object({ id }),
+      timelineEntries: z.object({
+        edges: z.array(
+          z.object({
+            node: z.object({
+              id,
+              timestamp: z.object({ iso8601: z.iso.datetime({ offset: true }) }),
+              actor: z.object({ __typename: z.string() }),
+            }),
+          }),
+        ),
+      }),
+    })
+    .nullable(),
+  generatedReplies: z.array(
+    z.object({
+      timelineEntryId: id.nullable(),
+      createdBy: z.object({ machineUserId: id.optional() }),
+    }),
+  ),
+});
+const workflowDefinition = z.object({
+  trigger: z.string(),
+  startStepId: id.nullable(),
+  steps: z.array(
+    z.object({ id, type: z.string(), payload: z.string(), transitions: z.array(id.nullable()) }),
+  ),
+});
+const workflowFields = "trigger startStepId steps { id type payload transitions }";
+const publishedWorkflow = z.object({
+  workflow: workflowDefinition
+    .extend({
+      publishedAt: z.object({ iso8601: z.string() }).nullable(),
+      publishedRevision: z.object({ id }).nullable(),
+    })
+    .nullable(),
+});
+const workflowNotePage = z.object({
+  thread: z
+    .object({
+      id,
+      customer: z.object({ id }),
+      timelineEntries: z.object({
+        edges: z.array(
+          z.object({
+            node: z.object({
+              entry: z.object({ noteId: id, isEdited: z.boolean() }),
+              actor: z.object({ workflow: z.object({ id }).nullable().optional() }),
+            }),
+          }),
+        ),
+        pageInfo: z.object({ hasPreviousPage: z.boolean(), startCursor: id.nullable() }),
+      }),
+    })
+    .nullable(),
+});
+const executionPage = z.object({
+  workflowExecutionsByEntity: z.object({
+    edges: z.array(
+      z.object({
+        node: z.object({
+          executionStatus: z.string(),
+          startedAt: z.object({ iso8601: z.iso.datetime({ offset: true }) }).nullable(),
+        }),
+      }),
+    ),
+    pageInfo: z.object({ hasNextPage: z.boolean(), endCursor: id.nullable() }),
+  }),
+});
+
+const workflowActor = z.object({
+  __typename: z.string(),
+  workflow: z.object({ id }).nullable().optional(),
+});
+const discussionOriginSchema = discussionSchema
+  .pick({ id: true, threadId: true, agent: true, status: true, type: true })
+  .extend({
+    thread: z.object({ id, customer: z.object({ id }) }).nullable(),
+    createdBy: workflowActor,
+    messages: z.object({
+      edges: z.array(z.object({ node: z.object({ id, createdBy: workflowActor }) })),
+    }),
+  });
 export interface PlainClient {
+  discussionOrigin(id: string): Promise<z.infer<typeof discussionOriginSchema> | null>;
+  sourceWorkflow(threadId: string, customerId: string, noteId: string): Promise<string | null>;
+  workflowCoversMessage(threadId: string, workflowId: string, since: number): Promise<boolean>;
+  triggerWorkflow(threadId: string, workflowId: string, agentId: string): Promise<void>;
+  draftState(threadId: string): Promise<z.infer<typeof draftStateSchema>>;
+  addGeneratedReply(threadId: string, timelineEntryId: string, markdown: string): Promise<void>;
   identity(): Promise<{ workspaceId: string; agentId: string }>;
   discussion(id: string): Promise<PlainDiscussion>;
   thread(id: string): Promise<PlainThread>;
+  customerMembership(customerId: string): Promise<PlainMembership>;
   sendDiscussionMessage(id: string, content: string): Promise<void>;
   createNote(threadId: string, customerId: string, content: string): Promise<void>;
   setStatus(id: string, status: "IN_PROGRESS" | "IDLE"): Promise<void>;
@@ -124,6 +238,155 @@ export function createPlainClient(options: {
     if (result === undefined || result.error !== null) throw new Error("plain_mutation_error");
   }
   return {
+    async discussionOrigin(discussionId) {
+      const actor = "createdBy { __typename ... on SystemActor { workflow { id } } }";
+      const result = await query(
+        `query($id: ID!) { discussion(discussionId: $id) {
+        id threadId status type agent { id } thread { id customer { id } } ${actor}
+        messages(first: 1) { edges { node { id ${actor} } } }
+      } }`,
+        { id: discussionId },
+      );
+      return z.object({ discussion: discussionOriginSchema.nullable() }).parse(result).discussion;
+    },
+    async sourceWorkflow(threadId, customerId, noteId) {
+      // The signed note ID binds the request to its author. Never take a workflow ID from note text.
+      let before: string | null = null;
+      do {
+        const { thread } = workflowNotePage.parse(
+          await query(
+            `query($id: ID!, $before: String) {
+            thread(threadId: $id) { id customer { id }
+              timelineEntries(filters: { entryTypes: [NOTE] }, last: 50, before: $before) {
+                edges { node { entry { ... on NoteEntry { noteId isEdited } }
+                  actor { ... on SystemActor { workflow { id } } } } }
+                pageInfo { hasPreviousPage startCursor }
+              }
+            }
+          }`,
+            { id: threadId, before },
+          ),
+        );
+        if (!thread || thread.id !== threadId || thread.customer.id !== customerId) return null;
+        const { edges, pageInfo } = thread.timelineEntries;
+        const source = edges.find(({ node }) => node.entry.noteId === noteId)?.node;
+        if (source) return source.entry.isEdited ? null : (source.actor.workflow?.id ?? null);
+        if (!pageInfo.hasPreviousPage) return null;
+        if (!pageInfo.startCursor || pageInfo.startCursor === before)
+          throw new Error("plain_invalid_cursor");
+        before = pageInfo.startCursor;
+      } while (before);
+      return null;
+    },
+    async workflowCoversMessage(threadId, workflowId, since) {
+      // The manual workflow creates the note that starts Hub. Plain can have accepted it
+      // before the signed note webhook reaches us, including after a lost HTTP response.
+      let after: string | null = null;
+      do {
+        const { edges, pageInfo }: z.infer<typeof executionPage>["workflowExecutionsByEntity"] =
+          executionPage.parse(
+            await query(
+              `query($thread: ID!, $workflow: ID!, $after: String) {
+            workflowExecutionsByEntity(filters: { entityType: THREAD, entityId: $thread, workflowId: $workflow },
+              first: 50, after: $after) {
+              edges { node { executionStatus startedAt { iso8601 } } }
+              pageInfo { hasNextPage endCursor }
+            }
+          }`,
+              { thread: threadId, workflow: workflowId, after },
+            ),
+          ).workflowExecutionsByEntity;
+        if (
+          edges.some(
+            ({ node }) =>
+              node.executionStatus === "QUEUED" ||
+              (["RUNNING", "WAITING", "SUCCESS"].includes(node.executionStatus) &&
+                node.startedAt &&
+                Date.parse(node.startedAt.iso8601) >= since),
+          )
+        )
+          return true;
+        if (!pageInfo.hasNextPage) return false;
+        if (!pageInfo.endCursor || pageInfo.endCursor === after)
+          throw new Error("plain_invalid_cursor");
+        after = pageInfo.endCursor;
+      } while (after);
+      return false;
+    },
+    async triggerWorkflow(threadId, workflowId, agentId) {
+      // The workflow is editable in Plain. Verify the published revision, including when
+      // an unpublished edit differs from it, before letting it act on the customer thread.
+      const { workflow } = publishedWorkflow.parse(
+        await query(
+          `query($id: ID!) { workflow(workflowId: $id) { publishedAt { iso8601 } publishedRevision { id } ${workflowFields} } }`,
+          { id: workflowId },
+        ),
+      );
+      if (!workflow?.publishedAt) throw new Error("plain_draft_workflow_unpublished");
+      const definition = workflow.publishedRevision
+        ? z
+            .object({
+              workflowRevision: z.object({ definition: workflowDefinition.nullable() }).nullable(),
+            })
+            .parse(
+              await query(
+                `query($id: ID!, $revision: ID!) { workflowRevision(workflowId: $id, revisionId: $revision) { definition { ${workflowFields} } } }`,
+                { id: workflowId, revision: workflow.publishedRevision.id },
+              ),
+            ).workflowRevision?.definition
+        : workflow;
+      const steps = definition?.steps.filter((step) => step.type !== "NOTE");
+      const step = steps?.[0];
+      if (
+        !definition ||
+        !steps ||
+        steps.length !== 1 ||
+        !step ||
+        step.type !== "ACTION" ||
+        step.id !== definition.startStepId ||
+        step.transitions.some((next) => next !== null) ||
+        !z.object({ type: z.literal("manual") }).safeParse(JSON.parse(definition.trigger))
+          .success ||
+        !z
+          .union([
+            z.object({ type: z.literal("add_note") }),
+            z.object({
+              type: z.literal("start_sidekick_discussion"),
+              agentMachineUserId: z.literal(agentId),
+              markdownContent: z
+                .string()
+                .refine((value) => value.trimStart().startsWith("[suggest-reply]")),
+            }),
+          ])
+          .safeParse(JSON.parse(step.payload)).success
+      )
+        throw new Error("plain_draft_workflow_not_internal_draft");
+      await mutate("triggerWorkflow", "TriggerWorkflowInput", { threadId, workflowId });
+    },
+    async draftState(threadId) {
+      // Plain returns suggestions for the latest inbound message. Read only their provenance.
+      return draftStateSchema.parse(
+        await query(
+          `query($id: ID!) {
+          thread(threadId: $id) { id status customer { id }
+            timelineEntries(last: 1, filters: { isMessage: true }) {
+              edges { node { id timestamp { iso8601 } actor { __typename } } }
+            }
+          }
+          generatedReplies(threadId: $id) {
+            timelineEntryId createdBy { ... on MachineUserActor { machineUserId } }
+          }
+        }`,
+          { id: threadId },
+        ),
+      );
+    },
+    addGeneratedReply: (threadId, timelineEntryId, markdown) =>
+      mutate("addGeneratedReply", "AddGeneratedReplyInput", {
+        threadId,
+        timelineEntryId,
+        markdown,
+      }),
     async identity() {
       const data = identitySchema.parse(
         await query("query { myMachineUser { id } myWorkspace { id } }"),
@@ -142,13 +405,25 @@ export function createPlainClient(options: {
     },
     async thread(threadId) {
       const data = await query(
-        `query($id: ID!) { thread(threadId: $id) { id title account { id name
-          accountFields { externalFieldId value { __typename ... on AccountFieldStringValue { stringValue } } }
-        } customer { id fullName company { id name } }
-        timelineEntries(last: 50) { edges { node { id llmText timestamp { iso8601 } } } pageInfo { hasPreviousPage } } } }`,
+        `query($id: ID!) { thread(threadId: $id) { id title account { ${accountSelection} } customer { id fullName company { id name } }
+        timelineEntries(last: 50) { edges { node { id actor { __typename } entry { __typename } llmText timestamp { iso8601 } } } pageInfo { hasPreviousPage } } } }`,
         { id: threadId },
       );
       return z.object({ thread: threadSchema }).parse(data).thread;
+    },
+    async customerMembership(customerId) {
+      const data = await query(
+        `query($id: ID!) { customer(customerId: $id) { id accountMemberships(first: 2) {
+          edges { node { account { ${accountSelection} } } } pageInfo { hasNextPage }
+        } } }`,
+        { id: customerId },
+      );
+      const { customer } = membershipCustomerSchema.parse(data);
+      if (customer?.id !== customerId) return { status: "unavailable" };
+      const { edges, pageInfo: pagination } = customer.accountMemberships;
+      if (pagination.hasNextPage || edges.length > 1) return { status: "multiple" };
+      const first = edges[0];
+      return first ? { status: "sole", account: first.node.account } : { status: "none" };
     },
     sendDiscussionMessage: (discussionId, markdownContent) =>
       mutate("sendDiscussionMessage", "SendDiscussionMessageInput", {

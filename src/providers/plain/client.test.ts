@@ -15,15 +15,23 @@ describe("Plain internal API client", () => {
           .parse(JSON.parse(init.body));
         operations.push(body.variables);
         assert.equal(/replyToThread|sendEmail|impersonation/u.test(body.query), false);
-        const field = body.query.includes("createNote") ? "createNote" : "sendDiscussionMessage";
+        const field = [
+          "createNote",
+          "sendDiscussionMessage",
+          "addGeneratedReply",
+          "triggerWorkflow",
+        ].find((name) => body.query.includes(name));
+        assert.ok(field);
         return Response.json({ data: { [field]: { error: null } } });
       },
     });
     await client.createNote("t_one", "c_one", "Internal");
     await client.sendDiscussionMessage("d_one", "Internal");
+    await client.addGeneratedReply("t_one", "entry_one", "Draft");
     assert.deepEqual(operations, [
       { input: { threadId: "t_one", customerId: "c_one", text: "Internal", markdown: "Internal" } },
       { input: { discussionId: "d_one", markdownContent: "Internal" } },
+      { input: { threadId: "t_one", timelineEntryId: "entry_one", markdown: "Draft" } },
     ]);
   });
   it("treats GraphQL and mutation errors as failures without leaking their bodies", async () => {
@@ -163,3 +171,203 @@ describe("Plain account project fields", () => {
     assert.equal((await client.thread("thread-example")).account, null);
   });
 });
+
+describe("Plain customer membership query", () => {
+  const account = {
+    id: "account-one",
+    name: "One",
+    accountFields: [
+      {
+        externalFieldId: "gcp_project_id",
+        value: { __typename: "AccountFieldStringValue", stringValue: "example-project" },
+      },
+      {
+        externalFieldId: "private_notes",
+        value: { __typename: "AccountFieldStringValue", stringValue: "internal-only" },
+      },
+    ],
+  };
+  for (const [count, hasNextPage, status] of [
+    [0, false, "none"],
+    [1, false, "sole"],
+    [2, false, "multiple"],
+    [1, true, "multiple"],
+  ] as const) {
+    it(`checks ${count} memberships with hasNextPage=${hasNextPage}`, async () => {
+      const client = createPlainClient({
+        apiKey: "test-key",
+        fetch: async (_url, init) => {
+          assert.ok(typeof init?.body === "string");
+          const request = z
+            .object({ query: z.string(), variables: z.object({ id: z.string() }) })
+            .parse(JSON.parse(init.body));
+          assert.match(request.query, /accountMemberships\(first: 2\)/u);
+          assert.equal(request.variables.id, "customer-one");
+          return Response.json({
+            data: {
+              customer: {
+                id: "customer-one",
+                accountMemberships: {
+                  edges: Array.from({ length: count }, (_, i) => ({
+                    node: { account: { ...account, id: `account-${i}` } },
+                  })),
+                  pageInfo: { hasNextPage },
+                },
+              },
+            },
+          });
+        },
+      });
+      const membership = await client.customerMembership("customer-one");
+      assert.equal(membership.status, status);
+      if (membership.status === "sole")
+        assert.deepEqual(membership.account.gcpProject, {
+          status: "valid",
+          projectId: "example-project",
+        });
+      assert.ok(!JSON.stringify(membership).includes("internal-only"));
+    });
+  }
+});
+
+describe("Plain correction workflow provenance and coverage", () => {
+  it.each([false, true])(
+    "locates the signed note across pages and rejects edits (edited=%s)",
+    async (isEdited) => {
+      const cursors: unknown[] = [];
+      const client = createPlainClient({
+        apiKey: "test",
+        fetch: async (_url, init) => {
+          assert.ok(typeof init?.body === "string");
+          const { variables } = z
+            .object({ variables: z.object({ id: z.string(), before: z.string().nullable() }) })
+            .parse(JSON.parse(init.body));
+          cursors.push(variables.before);
+          const older = variables.before !== null;
+          return Response.json({
+            data: {
+              thread: {
+                id: "t",
+                customer: { id: "c" },
+                timelineEntries: {
+                  edges: [
+                    {
+                      node: {
+                        entry: { noteId: older ? "source" : "unrelated", isEdited },
+                        actor: { workflow: { id: "wf_shared" } },
+                      },
+                    },
+                  ],
+                  pageInfo: { hasPreviousPage: !older, startCursor: older ? null : "older" },
+                },
+              },
+            },
+          });
+        },
+      });
+      assert.equal(await client.sourceWorkflow("t", "c", "source"), isEdited ? null : "wf_shared");
+      assert.deepEqual(cursors, [null, "older"]);
+      assert.equal(await client.sourceWorkflow("t", "different", "source"), null);
+    },
+  );
+
+  it.each(["RUNNING", "QUEUED", "FAILED", "SUCCESS"])(
+    "checks executions of this workflow across pages (%s)",
+    async (status) => {
+      const since = "2026-10-22T10:01:00Z";
+      const seen: unknown[] = [];
+      const client = createPlainClient({
+        apiKey: "test",
+        fetch: async (_url, init) => {
+          assert.ok(typeof init?.body === "string");
+          const { variables } = z
+            .object({
+              variables: z.object({
+                thread: z.string(),
+                workflow: z.string(),
+                after: z.string().nullable(),
+              }),
+            })
+            .parse(JSON.parse(init.body));
+          seen.push(variables);
+          const next = variables.after !== null;
+          const executionStatus = next ? status : "SUCCESS";
+          const startedAt =
+            executionStatus === "QUEUED"
+              ? null
+              : { iso8601: next ? since : "2026-10-22T10:00:00Z" };
+          return Response.json({
+            data: {
+              workflowExecutionsByEntity: {
+                edges: [{ node: { executionStatus, startedAt } }],
+                pageInfo: { hasNextPage: !next, endCursor: next ? null : "more" },
+              },
+            },
+          });
+        },
+      });
+      assert.equal(
+        await client.workflowCoversMessage("t", "wf", Date.parse(since)),
+        status !== "FAILED",
+      );
+      assert.deepEqual(seen, [
+        { thread: "t", workflow: "wf", after: null },
+        { thread: "t", workflow: "wf", after: "more" },
+      ]);
+    },
+  );
+});
+
+it.each(["add_note", "start_sidekick_discussion", "wrong_agent", "unmarked", "send_message"])(
+  "uses the published %s action to decide whether to rerun",
+  async (kind) => {
+    const ops: unknown[] = [];
+    const definition = (type: string) => ({
+      trigger: '{"type":"manual"}',
+      startStepId: "step",
+      steps: [
+        {
+          id: "step",
+          type: "ACTION",
+          payload: JSON.stringify({
+            type: ["wrong_agent", "unmarked"].includes(type) ? "start_sidekick_discussion" : type,
+            agentMachineUserId: type === "wrong_agent" ? "other" : "agent",
+            markdownContent: type === "unmarked" ? "chat" : "[suggest-reply] investigate",
+          }),
+          transitions: [null],
+        },
+      ],
+    });
+    const client = createPlainClient({
+      apiKey: "test",
+      fetch: async (_url, init) => {
+        assert.ok(typeof init?.body === "string");
+        const { query, variables } = z
+          .object({ query: z.string(), variables: z.unknown() })
+          .parse(JSON.parse(init.body));
+        ops.push(variables);
+        if (query.includes("publishedAt"))
+          return Response.json({
+            data: {
+              workflow: {
+                ...definition("add_note"),
+                publishedAt: { iso8601: "2026-10-22T10:00:00Z" },
+                publishedRevision: { id: "live" },
+              },
+            },
+          });
+        if (query.includes("workflowRevision"))
+          return Response.json({ data: { workflowRevision: { definition: definition(kind) } } });
+        assert.match(query, /triggerWorkflow/u);
+        return Response.json({ data: { triggerWorkflow: { error: null } } });
+      },
+    });
+    if (["add_note", "start_sidekick_discussion"].includes(kind))
+      await client.triggerWorkflow("t", "wf", "agent");
+    else await assert.rejects(client.triggerWorkflow("t", "wf", "agent"), /not_internal_draft/u);
+    const expected: unknown[] = [{ id: "wf" }, { id: "wf", revision: "live" }];
+    if (["add_note", "start_sidekick_discussion"].includes(kind))
+      expected.push({ input: { threadId: "t", workflowId: "wf" } });
+    assert.deepEqual(ops, expected);
+  },
+);

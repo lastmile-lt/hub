@@ -31,6 +31,7 @@ export interface PlainConfiguration {
   triggerId: string;
   endpoint: string;
   mapping?: PlainAccountMapping;
+  draftWorkflowId?: string;
 }
 export async function readPlainConfiguration(
   env: NodeJS.ProcessEnv,
@@ -45,6 +46,7 @@ export async function readPlainConfiguration(
   ] as const;
   if (
     names.every((name) => !env[name]) &&
+    !env["PLAIN_HUB_DRAFT_WORKFLOW_ID"] &&
     !env["PLAIN_HUB_ACCOUNT_MAPPING_PATH"] &&
     !env["PLAIN_HUB_API_URL"]
   )
@@ -82,6 +84,9 @@ export async function readPlainConfiguration(
     organizationId: env["PLAIN_HUB_ORGANIZATION_ID"]!,
     triggerId: env["PLAIN_HUB_TRIGGER_ID"]!,
     endpoint,
+    ...(env["PLAIN_HUB_DRAFT_WORKFLOW_ID"]?.trim()
+      ? { draftWorkflowId: env["PLAIN_HUB_DRAFT_WORKFLOW_ID"].trim() }
+      : {}),
     ...(mapping === undefined ? {} : { mapping }),
   };
 }

@@ -3,7 +3,11 @@ import { DurableWorkflowEngine } from "../../workflows/engine.js";
 import assert from "node:assert/strict";
 import { describe, it } from "vitest";
 import { isAcceptedTriggerProviderMatch } from "../../triggers/index.js";
-import { createPlainProvider, createPlainReplyExecutor } from "./provider.js";
+import {
+  createPlainProvider,
+  createPlainReplyExecutor,
+  routePlainDraftInvestigations,
+} from "./provider.js";
 import { fixture } from "./test-utils.js";
 import type { PlainAccountMapping } from "./config.js";
 import type { PlainThread } from "./client.js";
@@ -77,6 +81,418 @@ describe("Plain internal investigations", () => {
       outputContext: { provider: "plain", ...f.binding, event },
     });
     assert.deepEqual(f.calls, [["note", "t_example", "c_example", "Findings"]]);
+  });
+  async function draftFixture(
+    draftWorkflowId?: string,
+    source: "plain.discussion" | "plain.note" = "plain.note",
+  ) {
+    const f = await fixture(source);
+    const event = {
+      ...f.event,
+      source: "plain.note" as const,
+      noteId: "n_source",
+      discussionId: null,
+      threadId: "t_example",
+      customerId: "c_example",
+      text: "[suggest-reply] Investigate",
+    };
+    const draft = { timelineEntryId: "entry", markdown: "¿Puedes confirmar el pedido?" };
+    const message = {
+      id: "entry",
+      timestamp: { iso8601: event.timestamp },
+      actor: { __typename: "CustomerActor" },
+    };
+    const thread = {
+      id: event.threadId,
+      status: "TODO",
+      customer: { id: event.customerId },
+      timelineEntries: { edges: [{ node: message }] },
+    };
+    const generatedReplies: { timelineEntryId: string; createdBy: { machineUserId: string } }[] =
+      [];
+    f.client.draftState = async () => ({ thread, generatedReplies });
+    const send = f.client.addGeneratedReply.bind(f.client);
+    f.client.addGeneratedReply = async (...args) => {
+      await send(...args);
+      generatedReplies.push({
+        timelineEntryId: args[1],
+        createdBy: { machineUserId: event.agentId },
+      });
+    };
+    const execute = (withDraft = true) =>
+      createPlainReplyExecutor({ ...f, draftWorkflowId })({
+        agentExecutionId: "execution",
+        toolType: "plain.reply",
+        args: {
+          content: "Internal evidence and draft heading",
+          ...(withDraft ? { customerDraft: draft } : {}),
+        },
+        outputContext: { provider: "plain", ...f.binding, event },
+      });
+    return { f, event, draft, message, thread, execute };
+  }
+
+  async function workflowDiscussionFixture() {
+    const {
+      f,
+      event: note,
+      draft,
+      thread,
+      message,
+    } = await draftFixture("wf_shared", "plain.discussion");
+    const inbound = { ...f.event, threadId: note.threadId, text: note.text };
+    const actor = { __typename: "SystemActor", workflow: { id: "wf_shared" } };
+    const first = { id: inbound.discussionMessageId!, createdBy: actor };
+    const origin = {
+      id: inbound.discussionId!,
+      type: "AGENT_SESSION",
+      status: "OPEN",
+      agent: { id: f.binding.agentId },
+      threadId: thread.id,
+      thread,
+      createdBy: actor,
+      messages: { edges: [{ node: first }] },
+    };
+    f.client.discussionOrigin = async () => origin;
+    const discussion = f.client.discussion.bind(f.client);
+    f.client.discussion = async (id) => ({ ...(await discussion(id)), threadId: thread.id });
+    const provider = createPlainProvider({
+      ...f,
+      configurationStoreForProject: () => f.store,
+      connectionsForProject: () => {
+        throw new Error("unused");
+      },
+    });
+    const match = async () => {
+      const matches = await provider.match({ ...f.external, payload: inbound });
+      assert.ok(typeof matches !== "string" && isAcceptedTriggerProviderMatch(matches[0]));
+      return matches[0].outputContext;
+    };
+    const reply = createPlainReplyExecutor({ ...f, draftWorkflowId: "wf_shared" });
+    const execute = async (withDraft = true, context?: Awaited<ReturnType<typeof match>>) =>
+      reply({
+        agentExecutionId: "execution",
+        toolType: "plain.reply",
+        outputContext: context ?? (await match()),
+        args: { content: "Internal findings", ...(withDraft ? { customerDraft: draft } : {}) },
+      });
+    return { f, inbound, first, origin, message, draft, match, execute };
+  }
+
+  it("publishes one findings note and an editable suggestion from a workflow discussion", async () => {
+    const { f, draft, execute } = await workflowDiscussionFixture();
+    await execute();
+    assert.deepEqual(f.calls, [
+      ["suggestion", "t_example", "entry", draft.markdown],
+      ["note", "t_example", "c_example", "Internal findings"],
+    ]);
+  });
+  it("keeps a revised draft in the note when the composer already has a suggestion", async () => {
+    const { f, draft, execute } = await workflowDiscussionFixture();
+    await execute();
+    draft.markdown = "Revised wording";
+    await execute();
+    assert.equal(f.calls.filter(([kind]) => kind === "suggestion").length, 1);
+    assert.ok(String(f.calls.at(-1)?.[3]).endsWith(draft.markdown));
+  });
+  it("posts a blocked workflow investigation as just the findings note", async () => {
+    const { f, execute } = await workflowDiscussionFixture();
+    await execute(false);
+    assert.deepEqual(f.calls, [["note", "t_example", "c_example", "Internal findings"]]);
+  });
+  it("retains the draft in the findings note when composer delivery is uncertain", async () => {
+    const { f, draft, execute } = await workflowDiscussionFixture();
+    f.client.addGeneratedReply = async () => {
+      throw new Error("unavailable");
+    };
+    await execute();
+    assert.equal(f.calls.length, 1);
+    assert.ok(String(f.calls[0]?.[3]).endsWith(draft.markdown));
+  });
+  it("keeps a follow-up with the same marker inside the discussion", async () => {
+    const { f, inbound, execute } = await workflowDiscussionFixture();
+    inbound.discussionMessageId = "follow-up";
+    await execute(false);
+    await assert.rejects(execute(), /plain_draft_requires_opted_in/u);
+    assert.deepEqual(f.calls, [["discussion", "d_one", "Internal findings"]]);
+  });
+  it("rejects output if the workflow discussion has been reassigned", async () => {
+    const { f, origin, match, execute } = await workflowDiscussionFixture();
+    const context = await match();
+    origin.agent.id = "other";
+    await assert.rejects(execute(true, context), /plain_discussion_unavailable/u);
+    assert.deepEqual(f.calls, []);
+  });
+  it("reruns the originating workflow on a correction and keeps the stale status in the discussion", async () => {
+    const { f, message, execute } = await workflowDiscussionFixture();
+    message.id = "latest";
+    message.timestamp.iso8601 = "2026-10-22T10:01:00Z";
+    f.client.workflowCoversMessage = async () => false;
+    await execute();
+    assert.deepEqual(f.calls[0], ["rerun", "t_example", "wf_shared", "mu_example"]);
+    assert.equal(f.calls[1]?.[0], "discussion");
+    assert.equal(f.calls.length, 2);
+  });
+  it("uses the same workflow-written draft in the private note and composer, once per message", async () => {
+    const { f, draft, execute } = await draftFixture();
+    await Promise.all([execute(), execute()]);
+    assert.deepEqual(
+      f.calls.filter(([type]) => type === "suggestion"),
+      [["suggestion", "t_example", "entry", draft.markdown]],
+    );
+    assert.deepEqual(
+      f.calls.find(([type]) => type === "note"),
+      [
+        "note",
+        "t_example",
+        "c_example",
+        "Internal evidence and draft heading\n\n" + draft.markdown,
+      ],
+    );
+  });
+
+  it("makes a fresh suggestion for a follow-up carrying the requested information", async () => {
+    const { f, draft, message, event, execute } = await draftFixture();
+    await execute();
+    message.id = "follow-up";
+    message.timestamp.iso8601 = "2026-10-22T10:05:00Z";
+    event.timestamp = "2026-10-22T10:06:00Z";
+    draft.timelineEntryId = message.id;
+    draft.markdown = "Gracias por el número de pedido.";
+    await execute();
+    assert.deepEqual(
+      f.calls.filter(([kind]) => kind === "suggestion").map((call) => call.slice(2)),
+      [
+        ["entry", "¿Puedes confirmar el pedido?"],
+        ["follow-up", draft.markdown],
+      ],
+    );
+  });
+  it.each(["answered", "new-inbound", "closed", "after-trigger", "missing", "wrong-target"])(
+    "keeps the draft private when the target is %s",
+    async (reason) => {
+      const { f, draft, message, thread, execute } = await draftFixture();
+      if (reason === "answered") message.actor.__typename = "UserActor";
+      if (reason === "new-inbound") message.id = "newer-entry";
+      if (reason === "closed") thread.status = "DONE";
+      if (reason === "after-trigger") message.timestamp.iso8601 = "2026-10-22T11:00:00Z";
+      if (reason === "missing") thread.timelineEntries.edges.length = 0;
+      if (reason === "wrong-target") draft.timelineEntryId = "another-thread-entry";
+      await execute();
+      assert.deepEqual(
+        f.calls.map(([kind]) => kind),
+        ["note"],
+      );
+      assert.match(
+        String(f.calls[0]?.[3]),
+        /Composer suggestion skipped|previous draft was discarded/u,
+      );
+      assert.ok(!String(f.calls[0]?.[3]).includes(draft.markdown));
+    },
+  );
+  async function correctionFixture() {
+    const setup = await draftFixture("wf_shared");
+    const { f, message } = setup;
+    message.id = "corrected";
+    message.timestamp.iso8601 = "2026-10-22T10:01:00Z";
+    f.client.sourceWorkflow = async (thread, customer, note) => {
+      assert.deepEqual([thread, customer, note], ["t_example", "c_example", "n_source"]);
+      return "wf_shared";
+    };
+    f.client.workflowCoversMessage = async (thread, workflow, since) => {
+      assert.deepEqual(
+        [thread, workflow, since],
+        ["t_example", "wf_shared", Date.parse(message.timestamp.iso8601)],
+      );
+      return f.calls.some(([kind]) => kind === "rerun");
+    };
+    return setup;
+  }
+
+  it("discards obsolete output and requests one fresh workflow even for concurrent finishing runs", async () => {
+    const { f, execute, draft, event, message } = await correctionFixture();
+    await Promise.all([execute(), execute(false)]);
+    assert.deepEqual(
+      f.calls.filter(([kind]) => kind !== "note"),
+      [["rerun", "t_example", "wf_shared", "mu_example"]],
+    );
+    for (const note of f.calls.filter(([kind]) => kind === "note")) {
+      assert.ok(!String(note[3]).includes(draft.markdown));
+      assert.ok(!String(note[3]).includes("Internal evidence"));
+    }
+    // The normal subsequent workflow note sees the correction and delivers a fresh draft.
+    event.timestamp = "2026-10-22T10:02:00Z";
+    draft.timelineEntryId = message.id;
+    draft.markdown = "Checked the corrected order.";
+    await execute();
+    assert.deepEqual(f.calls.at(-2), ["suggestion", "t_example", "corrected", draft.markdown]);
+    assert.match(String(f.calls.at(-1)?.[3]), /Checked the corrected order/u);
+  });
+
+  it.each([
+    "wrong workflow",
+    "unknown workflow",
+    "already queued",
+    "failed lookup",
+    "lost acknowledgement",
+    "missing freshness",
+  ])("suppresses stale content when refresh encounters %s", async (reason) => {
+    const { f, execute, draft } = await correctionFixture();
+    if (reason === "wrong workflow") f.client.sourceWorkflow = async () => "wf_other";
+    if (reason === "unknown workflow") f.client.sourceWorkflow = async () => null;
+    if (reason === "already queued") f.client.workflowCoversMessage = async () => true;
+    if (reason === "failed lookup")
+      f.client.workflowCoversMessage = async () => {
+        throw new Error("denied");
+      };
+    if (reason === "missing freshness")
+      f.client.draftState = async () => {
+        throw new Error("denied");
+      };
+    if (reason === "lost acknowledgement")
+      f.client.triggerWorkflow = async () => {
+        throw new Error("timeout");
+      };
+    await execute();
+    assert.deepEqual(
+      f.calls.map(([kind]) => kind),
+      ["note"],
+    );
+    assert.ok(!String(f.calls[0]?.[3]).includes(draft.markdown));
+    assert.ok(!String(f.calls[0]?.[3]).includes("Internal evidence"));
+  });
+
+  it("rechecks the customer message between the composer write and the note", async () => {
+    const { f, execute, event, draft, message } = await correctionFixture();
+    event.timestamp = message.timestamp.iso8601;
+    draft.timelineEntryId = message.id;
+    f.client.addGeneratedReply = async () => {
+      message.id = "another-correction";
+      message.timestamp.iso8601 = "2026-10-22T10:03:00Z";
+    };
+    await execute();
+    assert.deepEqual(
+      f.calls.map(([kind]) => kind),
+      ["rerun", "note"],
+    );
+    assert.ok(!String(f.calls.at(-1)?.[3]).includes(draft.markdown));
+  });
+
+  it.each([true, false])(
+    "deduplicates only a covering investigation from the shared workflow (match=%s)",
+    async (matching) => {
+      const { f, event, execute, message } = await correctionFixture();
+      f.client.sourceWorkflow = async (_thread, _customer, note) =>
+        note === "n_new" && !matching ? "wf_other" : "wf_shared";
+      const newerNote = {
+        ...event,
+        eventId: "e_new",
+        noteId: "n_new",
+        deliveryId: "d_new",
+        timestamp: message.timestamp.iso8601,
+      };
+      const accepted = await f.database.persistPlainEvent({
+        ...f.external,
+        source: newerNote.source,
+        deliveryId: newerNote.deliveryId,
+        resourceId: newerNote.conversationKey,
+        payload: newerNote,
+      });
+      assert.ok(accepted.status === "accepted");
+      const provider = createPlainProvider({
+        ...f,
+        configurationStoreForProject: () => f.store,
+        connectionsForProject: () => {
+          throw new Error("unused");
+        },
+      });
+      const engine = new DurableWorkflowEngine({
+        database: f.database,
+        entitlements: null,
+        providers: [provider],
+      });
+      await engine.enqueue(accepted.event);
+      await execute();
+      assert.deepEqual(
+        f.calls.map(([kind]) => kind),
+        matching ? ["note"] : ["rerun", "note"],
+      );
+      if (matching) assert.match(String(f.calls[0]?.[3]), /investigation already covers/u);
+    },
+  );
+
+  it("admits one Hub investigation when the correction and native follow-up produce concurrent notes", async () => {
+    const { f, event, message } = await correctionFixture();
+    f.client.sourceWorkflow = async () => "wf_shared";
+    const provider = createPlainProvider({
+      ...f,
+      configurationStoreForProject: () => f.store,
+      connectionsForProject: () => {
+        throw new Error("unused");
+      },
+    });
+    const engine = new DurableWorkflowEngine({
+      database: f.database,
+      entitlements: null,
+      providers: [provider],
+    });
+    const route = routePlainDraftInvestigations(
+      { ...f, draftWorkflowId: "wf_shared" },
+      async (e) => {
+        await engine.enqueue(e);
+      },
+    );
+    const send = async (id: string) => {
+      const note = {
+        ...event,
+        eventId: id,
+        noteId: id,
+        deliveryId: id,
+        timestamp: message.timestamp.iso8601,
+      };
+      const receipt = await f.database.persistPlainEvent({
+        ...f.external,
+        source: note.source,
+        deliveryId: id,
+        payload: note,
+        resourceId: note.conversationKey,
+      });
+      assert.ok(receipt.status === "accepted");
+      await route(receipt.event);
+    };
+    await Promise.all([send("a"), send("b")]);
+    assert.equal(
+      (await f.database.listRunningTriggerRunsForProject(f.binding.projectId)).length,
+      1,
+    );
+    message.timestamp.iso8601 = "2026-10-22T10:03:00Z";
+    await send("c");
+    assert.equal(
+      (await f.database.listRunningTriggerRunsForProject(f.binding.projectId)).length,
+      2,
+    );
+  });
+
+  it("preserves the internal draft when generated reply access fails", async () => {
+    const { f, execute, draft } = await draftFixture();
+    f.client.addGeneratedReply = async () => {
+      throw new Error("private upstream error");
+    };
+    await execute();
+    assert.deepEqual(
+      f.calls.map(([kind]) => kind),
+      ["note"],
+    );
+    assert.ok(String(f.calls[0]?.[3]).endsWith(draft.markdown));
+    assert.doesNotMatch(String(f.calls[0]?.[3]), /private upstream/u);
+  });
+  it("requires an opted-in note and verifies the customer before suggesting anything", async () => {
+    const { f, event, thread, execute } = await draftFixture();
+    thread.customer.id = "somebody-else";
+    await assert.rejects(execute(), /plain_thread_customer_mismatch/u);
+    event.text = "Investigate";
+    await assert.rejects(execute(), /plain_draft_requires_opted_in_thread/u);
+    assert.deepEqual(f.calls, []);
   });
   it("persists stop-before-start suppression and rejects late output while allowing a later turn", async () => {
     const f = await fixture();
@@ -488,4 +904,86 @@ it("keeps missing account fields and standalone discussions unmapped without gue
       status: "unmapped",
     });
   }
+});
+
+it("keeps membership candidates separate from confirmed projects and fails closed on ambiguity", async () => {
+  const f = await fixture();
+  const original = f.client.thread.bind(f.client);
+  f.client.thread = async (id) => {
+    const t = await original(id);
+    return {
+      ...t,
+      account: null,
+      customer: { ...t.customer, company: { id: "legacy", name: "Legacy" } },
+    };
+  };
+  const account = {
+    id: "member",
+    name: "Example",
+    gcpProject: { status: "valid", projectId: "example-project" },
+  } as const;
+  const accounts = {
+    legacy: { projects: ["legacy-project"], defaultProject: "legacy-project" },
+    member: { projects: ["example-project"] },
+  };
+  const provider = createPlainProvider({
+    ...f,
+    mapping: { accounts },
+    configurationStoreForProject: () => f.store,
+    connectionsForProject: () => {
+      throw new Error("unused");
+    },
+  });
+  const event = {
+    ...f.event,
+    source: "plain.note" as const,
+    discussionId: null,
+    threadId: "t_example",
+  };
+  const readMapping = async () =>
+    z
+      .object({
+        projectMapping: z.object({
+          status: z.string(),
+          candidateProject: z.string().optional(),
+          name: z.string().optional(),
+          defaultProject: z.string().optional(),
+          beforeCustomerDataRead: z.string().optional(),
+          reason: z.string().optional(),
+        }),
+      })
+      .parse(
+        await provider.materializeContext!({
+          executionId: "execution",
+          ...f.external,
+          triggerContext: {
+            provider: "plain",
+            event: { plain: event },
+            target: { provider: "plain", ...f.binding, event },
+          },
+        }),
+      ).projectMapping;
+  f.client.customerMembership = async (id) => {
+    assert.equal(id, "c_example");
+    return { status: "sole", account };
+  };
+  const candidate = await readMapping();
+  assert.equal(candidate.status, "candidate");
+  assert.equal(candidate.candidateProject, "example-project");
+  assert.equal(candidate.name, "Example");
+  assert.equal(candidate.defaultProject, undefined);
+  assert.match(String(candidate.beforeCustomerDataRead), /ask support/u);
+  accounts.member.projects = [];
+  assert.equal((await readMapping()).reason, "project_mapping_conflict");
+  for (const status of ["none", "multiple"] as const) {
+    f.client.customerMembership = async () => ({ status });
+    const mapping = await readMapping();
+    assert.equal(mapping.status, "unmapped");
+    assert.equal(mapping.candidateProject, undefined);
+    assert.equal(mapping.defaultProject, undefined);
+  }
+  f.client.customerMembership = async () => {
+    throw new Error("sensitive error");
+  };
+  assert.equal((await readMapping()).reason, "customer_membership_unavailable");
 });

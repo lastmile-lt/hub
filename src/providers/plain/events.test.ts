@@ -52,6 +52,7 @@ it("accepts a note mention added by an edit, deduplicates later edits, strips me
   const parsed = normalizePlainEvent(event, "ws_example", "mu_example")!;
   assert.equal(parsed.actorId, "u_two");
   assert.equal(parsed.source, "plain.note");
+  assert.equal(parsed.noteId, "n_one");
   assert.equal(parsed.text.trim(), "Investigate");
   const edited = normalizePlainEvent(
     {

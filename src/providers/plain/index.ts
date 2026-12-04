@@ -5,7 +5,12 @@ import type { ProviderRegistration } from "../registration.js";
 import { outputContextProvider } from "../../execution-capabilities/outputs.js";
 import { createPlainClient, type PlainClient } from "./client.js";
 import { readPlainConfiguration, type PlainConfiguration } from "./config.js";
-import { createPlainProvider, createPlainReplyExecutor, plainReplyTool } from "./provider.js";
+import {
+  createPlainProvider,
+  createPlainReplyExecutor,
+  plainReplyTool,
+  routePlainDraftInvestigations,
+} from "./provider.js";
 import { createPlainWebhookSource } from "./webhook.js";
 
 /**
@@ -70,6 +75,30 @@ export async function createPlainRegistration(options: {
   // API operation as well as webhook intake until the configured identity is verified.
   const verifiedClient: PlainClient = {
     identity: () => client.identity(),
+    discussionOrigin: (id) => {
+      requireVerified();
+      return client.discussionOrigin(id);
+    },
+    sourceWorkflow: (...args) => {
+      requireVerified();
+      return client.sourceWorkflow(...args);
+    },
+    workflowCoversMessage: (...args) => {
+      requireVerified();
+      return client.workflowCoversMessage(...args);
+    },
+    triggerWorkflow: (...args) => {
+      requireVerified();
+      return client.triggerWorkflow(...args);
+    },
+    draftState: (id) => {
+      requireVerified();
+      return client.draftState(id);
+    },
+    addGeneratedReply: (threadId, entryId, markdown) => {
+      requireVerified();
+      return client.addGeneratedReply(threadId, entryId, markdown);
+    },
     discussion: (id) => {
       requireVerified();
       return client.discussion(id);
@@ -77,6 +106,10 @@ export async function createPlainRegistration(options: {
     thread: (id) => {
       requireVerified();
       return client.thread(id);
+    },
+    customerMembership: (id) => {
+      requireVerified();
+      return client.customerMembership(id);
     },
     sendDiscussionMessage: (id, content) => {
       requireVerified();
@@ -91,6 +124,12 @@ export async function createPlainRegistration(options: {
       return client.setStatus(id, status);
     },
   };
+  const replyOptions = {
+    database,
+    client: verifiedClient,
+    binding,
+    draftWorkflowId: configuration.draftWorkflowId,
+  };
   const scheduleVerification = (handler: TriggerHandler, delay: number) => {
     timer = setTimeout(() => {
       checking = (async () => {
@@ -99,7 +138,7 @@ export async function createPlainRegistration(options: {
           if (identity.workspaceId !== binding.workspaceId || identity.agentId !== binding.agentId)
             throw new Error("plain_api_identity_mismatch");
           if (!running) return;
-          await source.start(handler);
+          await source.start(routePlainDraftInvestigations(replyOptions, handler));
           verified = running;
         } catch {
           // Do not log upstream error bodies, which may contain sensitive data.
@@ -153,7 +192,7 @@ export async function createPlainRegistration(options: {
         type: "plain.reply",
         tool: plainReplyTool,
         available: outputContextProvider("plain"),
-        execute: createPlainReplyExecutor({ database, client: verifiedClient, binding }),
+        execute: createPlainReplyExecutor(replyOptions),
       },
     ],
     requests: [
