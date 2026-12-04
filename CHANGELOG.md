@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.12.0-pickitoo.2 - 2026-12-04
+
+### Added
+
+- Plain investigations on a thread without a linked account read the customer's account memberships. Exactly one membership with a valid, allowed `gcp_project_id` gives `projectMapping.status: candidate` with `candidateProject` and no `defaultProject`; none, several, a failed lookup or an unusable field stay unmapped. The private YAML lookup by legacy company ID no longer selects a project on these threads. Needs `customerAccountMembership:read`; without it the lookup fails and the run stays unmapped. ([#10](https://github.com/lastmile-lt/hub/pull/10))
+- Opt-in composer drafts: a `[suggest-reply]` note or workflow discussion can pass `customerDraft` to `hub.reply`. Hub adds the draft to the internal note and offers it as a Plain suggested reply after checking the thread is still current. Needs `generatedReply:read` and `generatedReply:create`. ([#10](https://github.com/lastmile-lt/hub/pull/10))
+- Optional `PLAIN_HUB_DRAFT_WORKFLOW_ID`: when a newer customer message arrives during a draft investigation, Hub reruns that published manual Plain workflow instead of posting stale findings. Needs `workflowRule:read` and `workflowRule:trigger`. Unset keeps today's behaviour. ([#10](https://github.com/lastmile-lt/hub/pull/10))
+
+### Upgrade notes
+
+- No migrations and no required settings. The new features stay off until the Plain key gets the scopes above and the investigation prompt uses `candidate` and `[suggest-reply]` (see `docs/plain.md`).
+
 ## 0.12.0-pickitoo.1 - 2026-12-03
 
 The Pickitoo build of Hub 0.12.0: upstream 0.11.0 and 0.12.0 merged into 0.10.0-pickitoo.7.
