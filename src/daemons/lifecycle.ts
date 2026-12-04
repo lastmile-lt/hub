@@ -1704,9 +1704,9 @@ export class DaemonDispatchLifecycle {
           organizationId: intent.organizationId,
           triggerContext: intent.triggerContext,
         };
-        return async (candidate) => {
+        return async (candidate, signal) => {
           if (provider.loadImage === undefined) throw new Error("image download unavailable");
-          return provider.loadImage(candidate, launch);
+          return provider.loadImage(candidate, launch, signal);
         };
       },
     );

@@ -673,6 +673,7 @@ describe("Slack Phase 1 trigger provider", () => {
       size: 42,
     });
     const downloads: unknown[] = [];
+    const signal = new AbortController().signal;
     class DownloadingSlackClient extends RecordingSlackClient {
       downloadAttachment(input: { organizationId: string; teamId: string; fileId: string }) {
         downloads.push(input);
@@ -739,15 +740,16 @@ describe("Slack Phase 1 trigger provider", () => {
         ],
       );
       assert.equal(JSON.stringify(collection).includes("http"), false);
-      const response = await provider.loadImage!(collection.candidates[0]!, {
-        organizationId: "org-1",
-        triggerContext: match.triggerContext,
-      });
+      const response = await provider.loadImage!(
+        collection.candidates[0]!,
+        { organizationId: "org-1", triggerContext: match.triggerContext },
+        signal,
+      );
       assert.equal(await response.text(), "image bytes");
     }
     assert.deepEqual(downloads, [
-      { organizationId: "org-1", teamId: "T1", fileId: "F_trigger" },
-      { organizationId: "org-1", teamId: "T1", fileId: "F_trigger" },
+      { organizationId: "org-1", teamId: "T1", fileId: "F_trigger", signal },
+      { organizationId: "org-1", teamId: "T1", fileId: "F_trigger", signal },
     ]);
   });
 

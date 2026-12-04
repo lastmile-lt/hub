@@ -222,7 +222,15 @@ const fileTimelineSchema = z.object({
       node: z.object({
         id,
         timestamp: z.object({ iso8601: z.string() }),
-        entry: z.object({ noteId: id.optional(), attachments: filesSchema }).nullable().optional(),
+        entry: z
+          .object({
+            noteId: id.optional(),
+            attachments: filesSchema,
+            // Images pasted into an email body; downloaded like any other attachment.
+            inlineAttachments: filesSchema,
+          })
+          .nullable()
+          .optional(),
       }),
     }),
   ),
@@ -298,7 +306,11 @@ export interface PlainClient {
     threadId: string | null;
   }): Promise<{ messages: PlainFileMessage[]; complete: boolean }>;
   /** A short-lived download URL. Hub fetches it; it never reaches the agent or the logs. */
-  fileDownloadUrl(kind: PlainFileKind, fileId: string): Promise<PlainDownloadUrl>;
+  fileDownloadUrl(
+    kind: PlainFileKind,
+    fileId: string,
+    signal?: AbortSignal,
+  ): Promise<PlainDownloadUrl>;
 }
 
 /** Deliberately exposes no customer reply, impersonation, assignment, or resolution mutations. */
@@ -312,11 +324,13 @@ export function createPlainClient(options: {
   async function query(
     document: string,
     variables: Record<string, unknown> = {},
+    signal?: AbortSignal,
   ): Promise<unknown> {
+    const timeout = AbortSignal.timeout(15_000);
     const response = await transport(endpoint, {
       method: "POST",
       redirect: "error",
-      signal: AbortSignal.timeout(15_000),
+      signal: signal === undefined ? timeout : AbortSignal.any([timeout, signal]),
       headers: { authorization: `Bearer ${options.apiKey}`, "content-type": "application/json" },
       body: JSON.stringify({ query: document, variables }),
     });
@@ -628,7 +642,9 @@ export function createPlainClient(options: {
         const fragments = timelineFileEntries
           .map(
             (type) =>
-              `... on ${type} { ${type === "NoteEntry" ? "noteId " : ""}attachments { ${fileFields} } }`,
+              `... on ${type} { ${type === "NoteEntry" ? "noteId " : ""}attachments { ${fileFields} }${
+                type === "EmailEntry" ? ` inlineAttachments { ${fileFields} }` : ""
+              } }`,
           )
           .join(" ");
         const data = await query(
@@ -647,12 +663,17 @@ export function createPlainClient(options: {
             id: node.id,
             noteId: node.entry?.noteId ?? null,
             at: node.timestamp.iso8601,
-            files: plainFiles("attachment", node.entry?.attachments),
+            files: plainFiles("attachment", [
+              ...(node.entry?.attachments ?? []),
+              ...(node.entry?.inlineAttachments ?? []).filter(
+                (inline) => !node.entry?.attachments?.some((file) => file.id === inline.id),
+              ),
+            ]),
           });
       }
       return { messages, complete };
     },
-    async fileDownloadUrl(kind, fileId) {
+    async fileDownloadUrl(kind, fileId, signal) {
       const mutation =
         kind === "attachment"
           ? `mutation($input: CreateAttachmentDownloadUrlInput!) { createAttachmentDownloadUrl(input: $input) {
@@ -666,6 +687,7 @@ export function createPlainClient(options: {
           kind === "attachment"
             ? { input: { attachmentId: fileId } }
             : { input: { workspaceFileId: fileId } },
+          signal,
         );
       } catch {
         // A key without attachment:download gets a GraphQL error; it must not end the run.

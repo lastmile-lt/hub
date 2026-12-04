@@ -5,7 +5,12 @@ import { AgentSessions } from "./index.js";
 import { createMemoryDatabase } from "../db/memory.js";
 import { OutputExecutorRegistry, replyOutputTool } from "../execution-capabilities/outputs.js";
 import { createExecutionCapabilityServer } from "../execution-capabilities/server.js";
-import type { AgentConnection, AgentSnapshot } from "../daemons/agents/index.js";
+import {
+  DaemonAgentError,
+  type AgentConnection,
+  type AgentSnapshot,
+} from "../daemons/agents/index.js";
+import { DaemonResponseLostError } from "../daemons/protocol.js";
 import type { LaunchMachineIntent } from "../dispatcher/launch-machine-intent.js";
 import type { DaemonCreateAgentOptions } from "../daemons/protocol.js";
 import { readMcpMessage } from "../test-utils/mcp-response.js";
@@ -36,8 +41,20 @@ class TestAgents implements AgentConnection {
   }
   /** The arguments after the timeout: none unless the message carries images. */
   readonly imageArguments: unknown[][] = [];
+  readonly messageIds: string[] = [];
+  /** The daemon or provider rejects every message that carries images. */
+  refuseImages = false;
+  /** The next send times out before the daemon receives it. */
+  loseNextSend = false;
   async send(agentId: string, messageId: string, text: string, ...rest: unknown[]) {
+    if (this.loseNextSend) {
+      this.loseNextSend = false;
+      throw new DaemonResponseLostError();
+    }
+    if (this.refuseImages && rest[1] !== undefined)
+      throw new DaemonAgentError("Provider does not support image input");
     if (this.messages.has(messageId)) return;
+    this.messageIds.push(messageId);
     this.messages.add(messageId);
     this.deliveries.push({ agentId, text });
     this.imageArguments.push(rest.slice(1));
@@ -544,4 +561,70 @@ test("image problems never stop the prompt: caps and an unavailable downloader a
   );
   expect(text).toContain("could not list every image");
   expect(f.connection.imageArguments).toEqual([[]]);
+});
+
+test("a message whose images are refused is sent again without them and the run continues", async () => {
+  const f = await fixture(Date.now, async () => new Response(PNG));
+  f.connection.refuseImages = true;
+  const images = {
+    candidates: [image("F_now", "trigger"), image("huge", "history", 6 * 1024 * 1024)],
+    complete: true,
+  };
+  const run = await f.arrival(false, "daemon", {}, "Check", { images });
+  await run.dispatch();
+
+  expect(f.connection.messageIds).toEqual([`${run.executionId}:without-images`]);
+  expect(f.connection.imageArguments).toEqual([[]]);
+  const [text] = f.connection.deliveries.map((delivery) => delivery.text);
+  expect(text).toContain(
+    '"id":"F_now","filename":"F_now.png","message":"1700000002.000","status":"failed","reason":"delivery_refused"',
+  );
+  expect(text).toContain(
+    '"id":"huge","filename":"huge.png","message":"1700000001.000","status":"skipped_too_large"',
+  );
+  expect(text).toContain("refused the images, so Hub sent this message without them");
+  expect(text?.endsWith("Check")).toBe(true);
+});
+
+test("a retried dispatch of the execution that created the agent still sends the conversation's images", async () => {
+  const downloads: string[] = [];
+  const f = await fixture(Date.now, async ({ id }) => {
+    downloads.push(id);
+    return new Response(PNG);
+  });
+  const images = {
+    candidates: [image("F_now", "trigger"), image("F_old", "history")],
+    complete: true,
+  };
+  const run = await f.arrival("thread", "daemon", {}, "What is wrong here?", { images });
+  f.connection.loseNextSend = true;
+  await expect(run.dispatch()).rejects.toBeInstanceOf(DaemonResponseLostError);
+  await run.dispatch();
+
+  // The retry downloads again; it sends the first message, so it keeps the earlier images.
+  expect(downloads).toEqual(["F_now", "F_old", "F_now", "F_old"]);
+  const sent = { data: Buffer.from(PNG).toString("base64"), mimeType: "image/png" };
+  expect(f.connection.imageArguments).toEqual([[[sent, sent]]]);
+  expect(f.connection.deliveries[0]?.text).toContain('"id":"F_old"');
+});
+
+test("image downloads end within half the time left to the execution deadline", async () => {
+  const f = await fixture(
+    Date.now,
+    (_candidate, signal) =>
+      new Promise<Response>((_resolve, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason));
+      }),
+  );
+  const run = await f.arrival(false, "daemon", {}, "Check", {
+    images: { candidates: [image("slow", "trigger")], complete: true },
+    deadlineAt: new Date(Date.now() + 1_000),
+  });
+  const started = Date.now();
+  await run.dispatch();
+
+  expect(Date.now() - started).toBeLessThan(900);
+  expect(f.connection.deliveries[0]?.text).toContain(
+    '"status":"failed","reason":"download_timeout"',
+  );
 });

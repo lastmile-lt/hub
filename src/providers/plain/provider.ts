@@ -215,12 +215,13 @@ export function createPlainProvider(
         complete,
       };
     },
-    async loadImage(candidate, launch) {
+    async loadImage(candidate, launch, signal) {
       // Plain is bound through the server environment, not an organization connection.
       return downloadPlainFile({
         organizationId: launch.organizationId,
         connectionId: "",
         locator: candidate.locator,
+        signal,
       });
     },
     async onAgentExecutionStarted(context) {

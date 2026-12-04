@@ -248,6 +248,43 @@ describe("durable multi-step workflow engine", () => {
     }
   });
 
+  it("ends the run without launching the agent when the person stops it while images are listed", async () => {
+    const rawConfiguration = deadlineConfiguration();
+    const trigger = readUnknownArray(rawConfiguration["triggers"])?.[0];
+    if (!isRecord(trigger)) throw new Error("test trigger unavailable");
+    const steps = readUnknownArray(trigger["steps"]);
+    if (steps === undefined || !isRecord(steps[0])) throw new Error("test steps unavailable");
+    Reflect.set(steps[0], "attachments", { images: true });
+    const fixture = await workflowFixture({ rawConfiguration });
+    const dispatched: LaunchMachineIntent[] = [];
+    const provider = {
+      ...providerMatch(fixture.configuration, fixture.revisionId),
+      async materializeImages() {
+        throw new Error("stopped_by_user");
+      },
+    } satisfies import("../triggers/index.js").TriggerProvider;
+    const { handler, engine } = createDurableWorkflowHandler({
+      database: fixture.database,
+      entitlements: fixture.entitlements,
+      providers: [provider],
+      dispatchLaunchMachineIntent: async (intent) => {
+        dispatched.push(intent);
+        throw new Error("the stopped run must not launch an agent");
+      },
+    });
+
+    await handler(fixture.trigger("run"));
+    await engine.processAvailable();
+    const run = (
+      await fixture.database.findTriggerRunsByProviderEventReceiptId(fixture.providerEventReceiptId)
+    )[0]!;
+    const [step] = await fixture.database.listWorkflowStepRunsForTriggerRun(run.id);
+
+    assert.equal(dispatched.length, 0);
+    assert.equal((await fixture.database.findTriggerRunById(run.id))?.status, "failed");
+    assert.equal(step?.failureReason, "stopped_by_user");
+  });
+
   it("fails an explicit context opt-in when its provider cannot materialize context", async () => {
     const fixture = await workflowFixture({ rawConfiguration: contextOnlyConfiguration() });
     const { handler, engine } = engineFor(fixture, []);

@@ -53,7 +53,8 @@ export interface AgentImage {
   mimeType: string;
 }
 
-export type ImageDownloader = (candidate: ImageCandidate) => Promise<Response>;
+/** Must stop the download when `signal` aborts: Hub aborts it on timeout and once it is done. */
+export type ImageDownloader = (candidate: ImageCandidate, signal: AbortSignal) => Promise<Response>;
 
 /** A download refused for a known reason; the reason is a fixed code safe to show the agent. */
 export class ImageUnavailableError extends Error {
@@ -131,18 +132,21 @@ async function downloadImage(
   | { status: "skipped_too_large" | "failed"; reason?: string }
 > {
   const { maxImageBytes } = context;
-  let timer: ReturnType<typeof setTimeout> | undefined;
   if (timeoutMs <= 0) return { status: "failed", reason: "download_timeout" };
+  // Aborting on timeout stops the transfer, so an abandoned download stops using memory.
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(
-      () => reject(new ImageUnavailableError("download_timeout")),
-      Math.max(0, timeoutMs),
-    );
+    timer = setTimeout(() => {
+      reject(new ImageUnavailableError("download_timeout"));
+      controller.abort(new ImageUnavailableError("download_timeout"));
+    }, timeoutMs);
   });
+  let response: Response | undefined;
   try {
     return await Promise.race([
       (async () => {
-        const response = await download(candidate);
+        response = await download(candidate, controller.signal);
         if (!response.ok) {
           await response.body?.cancel().catch(() => {});
           throw new ImageUnavailableError(`download_http_${response.status}`);
@@ -172,6 +176,9 @@ async function downloadImage(
     return { status: "failed", reason };
   } finally {
     clearTimeout(timer);
+    if (!controller.signal.aborted) controller.abort();
+    // A transport that ignores the signal still has its body cancelled; a read body is a no-op.
+    if (response?.bodyUsed === false) await response.body?.cancel().catch(() => {});
   }
 }
 

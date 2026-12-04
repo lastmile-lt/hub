@@ -133,6 +133,40 @@ describe("agent images", () => {
     ]);
   });
 
+  it("aborts a timed-out download so its transfer stops buffering", async () => {
+    const signals: AbortSignal[] = [];
+    let pulls = 0;
+    const { report } = await loadImages(
+      [candidate("headers"), candidate("body"), candidate("done")],
+      async ({ id }, signal) => {
+        signals.push(signal);
+        if (id === "headers") return new Promise<Response>(() => {});
+        if (id === "done") return new Response(png(10));
+        // Like fetch: the body keeps streaming until the signal aborts it.
+        const body = new ReadableStream<Uint8Array>({
+          pull: async (controller) => {
+            pulls += 1;
+            await new Promise((resolve) => setTimeout(resolve, 1));
+            if (signal.aborted) controller.error(signal.reason);
+            else controller.enqueue(new Uint8Array(1));
+          },
+        });
+        return new Response(body);
+      },
+      context,
+      { ...limits, maxImageBytes: Number.MAX_SAFE_INTEGER, downloadTimeoutMs: 20 },
+    );
+    expect(report.map(({ status, reason }) => [status, reason])).toEqual([
+      ["failed", "download_timeout"],
+      ["failed", "download_timeout"],
+      ["loaded", undefined],
+    ]);
+    expect(signals.map((signal) => signal.aborted)).toEqual([true, true, true]);
+    const pullsAfterTimeout = pulls;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(pulls).toBe(pullsAfterTimeout);
+  });
+
   it("shares one time budget across downloads and stops starting new ones when it runs out", async () => {
     vi.useFakeTimers();
     try {

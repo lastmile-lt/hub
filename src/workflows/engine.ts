@@ -669,18 +669,21 @@ export class DurableWorkflowEngine {
       throw new Error("workflow execution identity changed during context materialization");
     }
     if (step.attachments?.images !== true) return { executionId, intent };
-    return {
-      executionId,
-      intent: { ...intent, images: await this.materializeStepImages(run, step, executionId) },
-    };
+    const images = await this.materializeStepImages(run, step, executionId);
+    if (images === undefined) return undefined;
+    return { executionId, intent: { ...intent, images } };
   }
 
-  /** Lists the conversation's images. A failure never fails the run: the agent is told instead. */
+  /**
+   * Lists the conversation's images. A failure never fails the run: the agent is told instead.
+   * A stop the person asked for while the images were listed ends the run, as it does during
+   * context materialization.
+   */
   private async materializeStepImages(
     run: AcceptedWorkflowRun,
     step: CompiledProjectConfiguration["triggers"][number]["steps"][number],
     executionId: string,
-  ): Promise<ImageCollection> {
+  ): Promise<ImageCollection | undefined> {
     const provider = providerForTriggerContext(this.options.providers ?? [], run.triggerContext);
     if (provider?.materializeImages === undefined) return { candidates: [], complete: true };
     try {
@@ -693,6 +696,16 @@ export class DurableWorkflowEngine {
         triggerContext: run.triggerContext,
       });
     } catch (error) {
+      if (error instanceof Error && error.message === "stopped_by_user") {
+        const failed = await this.options.database!.failWorkflowRun(
+          run.id,
+          "failed",
+          error.message,
+          step.id,
+        );
+        if (failed?.transitioned === true) await this.notifyWorkflowRunTerminal(failed.run);
+        return undefined;
+      }
       this.report(error, "workflow.images.materialize", {
         triggerRunId: run.id,
         stepId: step.id,

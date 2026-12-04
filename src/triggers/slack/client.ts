@@ -100,6 +100,7 @@ export interface SlackBotClient {
     organizationId: string;
     teamId: string;
     fileId: string;
+    signal?: AbortSignal;
   }): Promise<Response>;
 }
 
@@ -278,6 +279,7 @@ export function createSlackBotClient(options: {
     organizationId: string;
     teamId: string;
     fileId: string;
+    signal?: AbortSignal;
   }): Promise<Response> {
     const token = await options.tokenForWorkspace(input.organizationId, input.teamId);
     if (token === undefined) throw workspaceNotConnected();
@@ -295,10 +297,12 @@ export function createSlackBotClient(options: {
     ) {
       throw new Error("Slack returned an invalid attachment URL");
     }
+    input.signal?.throwIfAborted();
+    const timeout = AbortSignal.timeout(options.requestTimeoutMs ?? SLACK_API_TIMEOUT_MS);
     return request(downloadUrl, {
       method: "GET",
       headers: { authorization: `Bearer ${token}` },
-      signal: AbortSignal.timeout(options.requestTimeoutMs ?? SLACK_API_TIMEOUT_MS),
+      signal: input.signal === undefined ? timeout : AbortSignal.any([timeout, input.signal]),
     });
   }
 

@@ -8,7 +8,11 @@ import {
   type LaunchMachineIntent,
 } from "../dispatcher/launch-machine-intent.js";
 import type { DaemonCreateAgentOptions } from "../daemons/protocol.js";
-import type { AgentConnection, AgentEvent } from "../daemons/agents/index.js";
+import {
+  DaemonAgentError,
+  type AgentConnection,
+  type AgentEvent,
+} from "../daemons/agents/index.js";
 import {
   executionToolDefinitions,
   type OutputExecutorRegistry,
@@ -95,10 +99,15 @@ export class AgentSessions {
         ? await input.createOptions()
         : undefined;
     // Downloads must not hold the session lock. A new agent gets the conversation's images; a
-    // continuation already saw the earlier ones and gets only those of its own message.
+    // continuation already saw the earlier ones and gets only those of its own message. A retried
+    // dispatch of the execution that created the agent still sends that agent's first message.
     const images = await this.loadImages(
       input,
-      storedSession === undefined || storedSession.agentId === null || options !== undefined,
+      incoming,
+      storedSession === undefined ||
+        storedSession.agentId === null ||
+        options !== undefined ||
+        incoming.agentSessionAction === "created",
     );
     const dispatched = await this.database.withAdvisoryLock(`agent-session:${lockId}`, async () => {
       const tools = executionToolDefinitions(
@@ -252,15 +261,42 @@ export class AgentSessions {
           );
         }
       }
-      if (images !== undefined && (images.report.length > 0 || !images.complete))
-        context.push(describeImages(images.report, images.complete));
-      await input.connection.send(
-        agentId,
-        input.executionId,
-        [...context, input.intent.prompt].join("\n\n"),
-        startupTimeoutMs,
-        ...(images === undefined || images.images.length === 0 ? [] : [images.images]),
-      );
+      const text = (report: string[]) => [...context, ...report, input.intent.prompt].join("\n\n");
+      const described =
+        images !== undefined && (images.report.length > 0 || !images.complete)
+          ? [describeImages(images.report, images.complete)]
+          : [];
+      if (images === undefined || images.images.length === 0) {
+        await input.connection.send(agentId, input.executionId, text(described), startupTimeoutMs);
+        return unsubscribe;
+      }
+      try {
+        await input.connection.send(
+          agentId,
+          input.executionId,
+          text(described),
+          startupTimeoutMs,
+          images.images,
+        );
+      } catch (error) {
+        // A daemon or provider that refuses the images must not fail the run. A lost response is
+        // not a refusal: the daemon may have accepted the message, and the dispatch retries it.
+        if (!(error instanceof DaemonAgentError)) throw error;
+        const report = images.report.map((entry) =>
+          entry.status === "loaded"
+            ? { ...entry, status: "failed" as const, reason: "delivery_refused" }
+            : entry,
+        );
+        await input.connection.send(
+          agentId,
+          // The daemon may keep the refused message's id; the retry is a different message.
+          `${input.executionId}:without-images`,
+          text([
+            `${describeImages(report, images.complete)}\nThe agent's provider refused the images, so Hub sent this message without them.`,
+          ]),
+          startupTimeoutMs,
+        );
+      }
       return unsubscribe;
     } catch (error) {
       unsubscribe();
@@ -270,6 +306,7 @@ export class AgentSessions {
 
   private async loadImages(
     input: { executionId: string; intent: LaunchMachineIntent },
+    execution: AgentExecutionRecord,
     firstTurn: boolean,
   ): Promise<LoadedImages | undefined> {
     const collection = input.intent.images;
@@ -280,15 +317,19 @@ export class AgentSessions {
     const download: ImageDownloader =
       this.imageDownloader?.(input.intent) ??
       (() => Promise.reject(new ImageUnavailableError("provider_unavailable")));
-    // Downloads run inside the dispatch timeout; leave at least half of it for the daemon.
-    const startupTimeoutMs = input.intent.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
+    // Downloads run inside the dispatch timeout: the startup timeout or the time left to the
+    // execution deadline, whichever is shorter. Leave at least half of it for the daemon.
+    const dispatchTimeoutMs = Math.min(
+      input.intent.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS,
+      (execution.deadlineAt?.getTime() ?? Number.POSITIVE_INFINITY) - this.now(),
+    );
     const loaded = await loadImages(
       candidates,
       download,
       { executionId: input.executionId },
       {
         ...IMAGE_LIMITS,
-        totalTimeoutMs: Math.min(IMAGE_LIMITS.totalTimeoutMs, startupTimeoutMs / 2),
+        totalTimeoutMs: Math.min(IMAGE_LIMITS.totalTimeoutMs, dispatchTimeoutMs / 2),
       },
     );
     return { ...loaded, complete: collection.complete };

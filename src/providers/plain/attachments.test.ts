@@ -147,6 +147,75 @@ describe("Plain image downloads", () => {
     );
   });
 
+  it("follows only https redirects and passes the abort signal to both requests", async () => {
+    const hops: Record<string, Response> = {
+      "https://files.plain.example/start": new Response(null, {
+        status: 302,
+        headers: { location: "/next" },
+      }),
+      "https://files.plain.example/next": new Response(null, {
+        status: 307,
+        headers: { location: "https://storage.example/object.png" },
+      }),
+      "https://storage.example/object.png": new Response(PNG),
+      "https://files.plain.example/downgrade": new Response(null, {
+        status: 302,
+        headers: { location: "http://storage.example/object.png" },
+      }),
+      "https://files.plain.example/loop": new Response(null, {
+        status: 302,
+        headers: { location: "https://files.plain.example/loop" },
+      }),
+    };
+    const requests: { url: string; redirect: unknown; signal: AbortSignal | undefined }[] = [];
+    const urlSignals: (AbortSignal | undefined)[] = [];
+    const resolver = createPlainAttachmentResolver(
+      {
+        fileDownloadUrl: async (_kind, id, signal) => {
+          urlSignals.push(signal);
+          return { status: "available", url: `https://files.plain.example/${id}` };
+        },
+      },
+      async (url, init) => {
+        const href = new URL(url instanceof Request ? url.url : url).href;
+        requests.push({ url: href, redirect: init?.redirect, signal: init?.signal ?? undefined });
+        return hops[href]?.clone() ?? new Response(null, { status: 404 });
+      },
+    );
+    const controller = new AbortController();
+    const resolve = (id: string) =>
+      resolver({
+        organizationId: "org",
+        connectionId: "",
+        locator: { kind: "attachment", id },
+        signal: controller.signal,
+      });
+
+    const response = await resolve("start");
+    assert.deepEqual(new Uint8Array(await response.arrayBuffer()), PNG);
+    assert.deepEqual(
+      requests.map(({ url, redirect }) => [url, redirect]),
+      [
+        ["https://files.plain.example/start", "manual"],
+        ["https://files.plain.example/next", "manual"],
+        ["https://storage.example/object.png", "manual"],
+      ],
+    );
+    for (const [id, reason] of [
+      ["downgrade", "download_url_invalid"],
+      ["loop", "download_redirect_refused"],
+    ] as const)
+      await assert.rejects(
+        resolve(id),
+        (error) => error instanceof ImageUnavailableError && error.reason === reason,
+      );
+    assert.equal(requests.filter(({ url }) => url.endsWith("/loop")).length, 4);
+    assert.ok(urlSignals.every((signal) => signal === controller.signal));
+    assert.ok(requests.every(({ signal }) => signal?.aborted === false));
+    controller.abort();
+    assert.ok(requests.every(({ signal }) => signal?.aborted === true));
+  });
+
   it("reads file metadata of discussion messages and thread timeline entries", async () => {
     const file = (id: string, mime = "image/png") => ({
       id,
@@ -154,7 +223,7 @@ describe("Plain image downloads", () => {
       fileMimeType: mime,
       fileSize: { bytes: 10 },
     });
-    const { client } = clientAnswering((query) =>
+    const { client, queries } = clientAnswering((query) =>
       query.includes("discussion(")
         ? {
             data: {
@@ -184,7 +253,11 @@ describe("Plain image downloads", () => {
                       node: {
                         id: "te_1",
                         timestamp: { iso8601: "2026-10-22T08:00:00Z" },
-                        entry: { attachments: [file("att_1")] },
+                        // An email whose pasted screenshot is also listed as an attachment.
+                        entry: {
+                          attachments: [file("att_1")],
+                          inlineAttachments: [file("inline_1"), file("att_1")],
+                        },
                       },
                     },
                     {
@@ -209,6 +282,10 @@ describe("Plain image downloads", () => {
           },
     );
     const result = await client.messageFiles({ discussionId: "d_1", threadId: "t_1" });
+    assert.match(
+      queries.find(({ query }) => query.includes("thread("))?.query ?? "",
+      /\.\.\. on EmailEntry \{ attachments \{ [^}]+\{ bytes \} \} inlineAttachments \{ id fileName/u,
+    );
     assert.equal(result.complete, false);
     assert.deepEqual(result.messages, [
       {
@@ -234,6 +311,13 @@ describe("Plain image downloads", () => {
             kind: "attachment",
             id: "att_1",
             fileName: "att_1.png",
+            mimeType: "image/png",
+            bytes: 10,
+          },
+          {
+            kind: "attachment",
+            id: "inline_1",
+            fileName: "inline_1.png",
             mimeType: "image/png",
             bytes: 10,
           },

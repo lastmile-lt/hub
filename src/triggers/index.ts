@@ -162,6 +162,7 @@ export interface TriggerProvider<
   loadImage?(
     candidate: ImageCandidate,
     launch: { organizationId: string; triggerContext: TriggerContext },
+    signal: AbortSignal,
   ): Promise<Response>;
   onDispatchAccepted?(
     triggerContext: TriggerContext,

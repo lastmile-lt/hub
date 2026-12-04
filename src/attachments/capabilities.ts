@@ -30,6 +30,8 @@ export interface AttachmentResolverInput {
   organizationId: string;
   connectionId: string;
   locator: unknown;
+  /** Aborts the download; image downloads pass it so a timed-out transfer stops. */
+  signal?: AbortSignal;
 }
 
 export type AttachmentResolver = (input: AttachmentResolverInput) => Promise<Response>;

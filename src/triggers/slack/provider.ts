@@ -353,11 +353,12 @@ export function createSlackTriggerProvider(options: {
         candidates.push(...slackImages(message.attachments, message.ts, "history", teamId));
       return { candidates, complete: history.complete };
     },
-    async loadImage(candidate, launch) {
+    async loadImage(candidate, launch, signal) {
       return downloadSlackAttachment({
         organizationId: launch.organizationId,
         connectionId: launch.triggerContext.event.slack.connection_id ?? "",
         locator: candidate.locator,
+        signal,
       });
     },
     async onDispatchAccepted(context, _outputContext, reactionState) {
