@@ -489,9 +489,10 @@ export function createPlainClient(options: {
         if (
           edges.some(
             ({ node }) =>
-              ["QUEUED", "RUNNING", "WAITING"].includes(node.executionStatus) &&
-              node.startedAt &&
-              Date.parse(node.startedAt.iso8601) >= since,
+              (node.executionStatus === "QUEUED" && !node.startedAt) ||
+              (["QUEUED", "RUNNING", "WAITING"].includes(node.executionStatus) &&
+                node.startedAt &&
+                Date.parse(node.startedAt.iso8601) >= since),
           )
         )
           return true;

@@ -131,6 +131,12 @@ export interface AgentExecutionRecord {
 
 export type AgentExecutionOutputAttemptStatus = "pending" | "succeeded" | "failed";
 
+export interface PlainNoteCheckpoint {
+  replyDigest: string;
+  noteDigest: string;
+  composerPending: boolean;
+}
+
 export interface AgentExecutionOutputAttempt {
   id: string;
   outputType: string;
@@ -139,7 +145,7 @@ export interface AgentExecutionOutputAttempt {
   leaseExpiresAt: Date;
   completedAt: Date | null;
   /** Digest of a Plain note submitted by this attempt, retained across uncertain acknowledgements. */
-  plainNoteDigest?: string;
+  plainNote?: PlainNoteCheckpoint;
 }
 
 export type HubAction = "interrupt" | "archive";
@@ -1537,7 +1543,11 @@ export interface Database {
     maxOutputs: number | undefined,
     startedAt: Date,
   ): Promise<AgentExecutionOutputAttempt | undefined>;
-  setPlainNoteDigest(executionId: string, attemptId: string, digest: string | null): Promise<void>;
+  setPlainNoteCheckpoint(
+    executionId: string,
+    attemptId: string,
+    note: PlainNoteCheckpoint | null,
+  ): Promise<void>;
   completeAgentExecutionOutput(
     executionId: string,
     attemptId: string,

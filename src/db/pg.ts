@@ -37,6 +37,7 @@ import type { DatabaseRuntime, QueryHandle, QueryRow } from "./runtime/index.js"
 import type { Locks } from "./runtime/locks/index.js";
 import type {
   AgentExecutionOutputAttempt,
+  PlainNoteCheckpoint,
   AgentExecutionRecord,
   AttachmentProvider,
   AttachmentRecord,
@@ -2461,14 +2462,18 @@ class PgDatabase implements Database {
     }
   }
 
-  async setPlainNoteDigest(executionId: string, attemptId: string, digest: string | null) {
+  async setPlainNoteCheckpoint(
+    executionId: string,
+    attemptId: string,
+    note: PlainNoteCheckpoint | null,
+  ) {
     const result = await this.pool.query(
       `update agent_executions set output_delivery_attempts =
-         case when $3::text is null then output_delivery_attempts #- array[$2, 'plainNoteDigest']
-           else jsonb_set(output_delivery_attempts, array[$2, 'plainNoteDigest'], to_jsonb($3::text)) end
+         case when $3::jsonb is null then output_delivery_attempts #- array[$2, 'plainNote']
+           else jsonb_set(output_delivery_attempts, array[$2, 'plainNote'], $3::jsonb) end
        where id = $1 and output_delivery_attempts -> $2 ->> 'outputType' = 'plain.reply'
          and output_delivery_attempts -> $2 ->> 'status' = 'pending' returning id`,
-      [executionId, attemptId, digest],
+      [executionId, attemptId, note && JSON.stringify(note)],
     );
     if (!result.rows.length) throw new Error("plain_output_attempt_unavailable");
   }

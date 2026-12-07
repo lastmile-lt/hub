@@ -335,10 +335,34 @@ describe("Plain internal investigations", () => {
     assert.doesNotMatch(String(f.calls[0]?.[3]), /Internal evidence/u);
   });
 
+  it("recognizes an already covered correction even when automatic reruns are disabled", async () => {
+    const { f, execute, message, event } = await draftFixture();
+    message.id = "new";
+    message.timestamp.iso8601 = "2026-10-22T10:01:00Z";
+    f.client.generatedReplies = async () => [
+      { timelineEntryId: message.id, createdBy: { machineUserId: event.agentId } },
+    ];
+    await execute();
+    assert.match(String(f.calls[0]?.[3]), /already covers/u);
+  });
+
+  it("preserves the explicit omission reason on a maximum-length findings note", async () => {
+    const { f, event } = await draftFixture();
+    await createPlainReplyExecutor(f)({
+      agentExecutionId: "id",
+      toolType: "plain.reply",
+      outputContext: { provider: "plain", ...f.binding, event },
+      args: { content: "x".repeat(10000), noDraftReason: "already_answered" },
+    });
+    const note = String(f.calls[0]?.[3]);
+    assert.equal(note.length, 10000);
+    assert.ok(note.endsWith("No composer draft needed."));
+  });
+
   it.each(["rejected", "accepted", "uncertain"] as const)(
     "reconciles a %s note write on retry after the composer succeeded",
     async (outcome) => {
-      const { f, event, draft } = await draftFixture();
+      const { f, event, draft, thread } = await draftFixture();
       const execution = await f.database.insertAgentExecution({
         organizationId: f.binding.organizationId,
         projectId: f.binding.projectId,
@@ -359,7 +383,7 @@ describe("Plain internal investigations", () => {
       f.client.hasInvestigationNote = async (_thread, _customer, _agent, _since, digest) => {
         return !!acceptedText && visible && noteDigest(acceptedText) === digest;
       };
-      const run = async () => {
+      const run = async (content = "Findings") => {
         const attempt = await f.database.beginAgentExecutionOutput(
           execution.id,
           "plain.reply",
@@ -373,7 +397,7 @@ describe("Plain internal investigations", () => {
             attemptId: attempt.id,
             toolType: "plain.reply",
             outputContext: { provider: "plain", ...f.binding, event },
-            args: { content: "Findings", customerDraft: draft },
+            args: { content, customerDraft: draft },
           });
           await f.database.completeAgentExecutionOutput(execution.id, attempt.id, new Date());
         } catch (error) {
@@ -383,13 +407,59 @@ describe("Plain internal investigations", () => {
       };
       await assert.rejects(run(), /plain_note_delivery_unconfirmed/u);
       visible = true;
+      if (outcome === "accepted") thread.status = "DONE";
       if (outcome === "uncertain") await assert.rejects(run(), /plain_note_delivery_uncertain/u);
       else await run();
       assert.equal(writes, outcome === "rejected" ? 2 : 1);
       assert.equal(f.calls.filter(([kind]) => kind === "suggestion").length, 1);
+      if (outcome === "rejected") {
+        await run();
+        assert.equal(writes, 2);
+        await run("Additional evidence");
+        assert.equal(writes, 3);
+      }
     },
   );
 
+  it("repairs only the composer when a retry follows verified findings and a failed composer read", async () => {
+    const { f, event, draft } = await draftFixture();
+    const execution = await f.database.insertAgentExecution({
+      organizationId: f.binding.organizationId,
+      projectId: f.binding.projectId,
+      machineId: null,
+      configurationRevisionId: f.external.configurationRevisionId,
+      triggerContext: null,
+      outputContext: null,
+    });
+    const readSuggestions = f.client.generatedReplies;
+    f.client.generatedReplies = async () => {
+      throw new Error("plain_http_403");
+    };
+    const run = async () => {
+      const attempt = await f.database.beginAgentExecutionOutput(
+        execution.id,
+        "plain.reply",
+        undefined,
+        new Date(),
+      );
+      assert.ok(attempt);
+      await createPlainReplyExecutor(f)({
+        agentExecutionId: execution.id,
+        attemptId: attempt.id,
+        toolType: "plain.reply",
+        outputContext: { provider: "plain", ...f.binding, event },
+        args: { content: "Findings", customerDraft: draft },
+      });
+      await f.database.completeAgentExecutionOutput(execution.id, attempt.id, new Date());
+    };
+    await run();
+    f.client.generatedReplies = readSuggestions;
+    await run();
+    assert.deepEqual(
+      f.calls.map(([kind]) => kind),
+      ["note", "suggestion"],
+    );
+  });
   it("uses the same workflow-written draft in the private note and composer, once per message", async () => {
     const { f, draft, execute } = await draftFixture();
     await Promise.all([execute(), execute()]);

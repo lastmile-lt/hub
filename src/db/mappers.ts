@@ -198,6 +198,7 @@ function toOutputDeliveryAttempts(
     ) {
       continue;
     }
+    const note = raw["plainNote"];
     attempts[id] = {
       id,
       outputType,
@@ -205,8 +206,17 @@ function toOutputDeliveryAttempts(
       startedAt,
       leaseExpiresAt,
       completedAt: completedAt!,
-      ...(typeof raw["plainNoteDigest"] === "string"
-        ? { plainNoteDigest: raw["plainNoteDigest"] }
+      ...(isRecord(note) &&
+      typeof note["noteDigest"] === "string" &&
+      typeof note["replyDigest"] === "string" &&
+      typeof note["composerPending"] === "boolean"
+        ? {
+            plainNote: {
+              noteDigest: note["noteDigest"],
+              replyDigest: note["replyDigest"],
+              composerPending: note["composerPending"],
+            },
+          }
         : {}),
     };
   }

@@ -21,6 +21,7 @@ import {
 import type {
   AgentExecutionRecord,
   AgentExecutionOutputAttempt,
+  PlainNoteCheckpoint,
   AgentExecutionHubAcknowledgementInput,
   AgentExecutionHubAcknowledgements,
   Database,
@@ -2362,14 +2363,18 @@ class MemoryDatabase implements Database {
     return attempt;
   }
 
-  async setPlainNoteDigest(executionId: string, attemptId: string, digest: string | null) {
+  async setPlainNoteCheckpoint(
+    executionId: string,
+    attemptId: string,
+    note: PlainNoteCheckpoint | null,
+  ) {
     const execution = this.agentExecutions.get(executionId);
     const attempt = execution?.outputDeliveryAttempts[attemptId];
     if (!execution || attempt?.status !== "pending" || attempt.outputType !== "plain.reply")
       throw new Error("plain_output_attempt_unavailable");
     const updated = { ...attempt };
-    if (digest === null) delete updated.plainNoteDigest;
-    else updated.plainNoteDigest = digest;
+    if (note === null) delete updated.plainNote;
+    else updated.plainNote = note;
     this.agentExecutions.set(executionId, {
       ...execution,
       outputDeliveryAttempts: { ...execution.outputDeliveryAttempts, [attemptId]: updated },

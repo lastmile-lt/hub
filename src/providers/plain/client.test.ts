@@ -308,7 +308,7 @@ describe("Plain correction workflow provenance and coverage", () => {
       });
       assert.equal(
         await client.workflowCoversMessage("t", "wf", Date.parse(since)),
-        status === "RUNNING",
+        ["RUNNING", "QUEUED"].includes(status),
       );
       assert.deepEqual(seen, [
         { thread: "t", workflow: "wf", after: null },

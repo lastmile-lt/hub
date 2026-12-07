@@ -370,6 +370,7 @@ interface DraftDelivery {
   includeBody: boolean;
   notice?: string;
   includeDraftInNote?: boolean;
+  composerPending?: boolean;
 }
 
 function requestsDraft(event: PlainEvent) {
@@ -506,12 +507,11 @@ async function refreshAfterCorrection(
   const covered =
     "A newer customer message arrived. An investigation already covers it. The previous draft was discarded.";
   const workflowId = options.draftWorkflowId;
-  if (!workflowId) return manual + " Hub automatic reruns require PLAIN_HUB_DRAFT_WORKFLOW_ID.";
   if (!event.customerId) return manual;
   const { client } = options;
   let stage = "workflow_origin";
   try {
-    if ((await draftWorkflow(client, event, workflowId)) !== workflowId) return manual;
+    const origin = workflowId ? await draftWorkflow(client, event, workflowId) : null;
     // Looking up provenance may span several pages. Reconcile against the current thread
     // before scheduling work; a teammate may already have answered in the meantime.
     stage = "thread_timeline";
@@ -533,12 +533,14 @@ async function refreshAfterCorrection(
       )
     )
       return covered;
+    if (!workflowId) return manual + " Hub automatic reruns require PLAIN_HUB_DRAFT_WORKFLOW_ID.";
+    if (origin !== workflowId) return manual;
     stage = "active_investigations";
     const since = Date.parse(latest.timestamp.iso8601);
     if ((await activeDraftCutoff(options, event)) >= since) return covered;
     stage = "workflow_history";
     if (await client.workflowCoversMessage(threadId, workflowId, since))
-      return "A fresh workflow launch is pending for the corrected message. The previous draft was discarded.";
+      return "The shared workflow is queued or in progress on this thread. The outdated draft was discarded. Check the pending run before requesting another.";
   } catch (error) {
     return `A newer customer message arrived. The previous draft was discarded. Hub could not verify ${stage} (${deliveryFailure(stage, error, options.executionId)}). Check the shared workflow before rerunning.`;
   }
@@ -607,6 +609,7 @@ async function offerComposerDraft(
     return {
       includeBody: true,
       includeDraftInNote: true,
+      composerPending: true,
       notice: `Hub could not read existing composer suggestions (${deliveryFailure("generated_replies", error, options.executionId)}). The draft is in this note for review.`,
     };
   }
@@ -631,6 +634,7 @@ async function offerComposerDraft(
     return {
       includeBody: true,
       includeDraftInNote: true,
+      composerPending: true,
       notice: `Could not confirm the composer write (${deliveryFailure("add_generated_reply", error, options.executionId)}). The draft is below.`,
     };
   }
@@ -697,6 +701,56 @@ function plainFailureCode(error: unknown): string {
   return "request_failed";
 }
 
+async function reconcileFindings(
+  options: ReplyOptions,
+  event: PlainEvent,
+  input: OutputExecutionInput,
+  threadId: string,
+  customerId: string,
+  replyDigest: string,
+  draft?: z.infer<typeof customerDraftSchema>,
+) {
+  if (!input.attemptId) return false;
+  const { database, client } = options;
+  const execution = await database.findAgentExecutionById(input.agentExecutionId);
+  if (!execution) throw new Error("plain_output_attempt_unavailable");
+  for (const attempt of Object.values(execution.outputDeliveryAttempts)) {
+    const checkpoint = attempt.plainNote;
+    if (!checkpoint || checkpoint.replyDigest !== replyDigest) continue;
+    if (
+      attempt.status !== "succeeded" &&
+      !(await client.hasInvestigationNote(
+        threadId,
+        customerId,
+        event.agentId,
+        event.timestamp,
+        checkpoint.noteDigest,
+      ))
+    )
+      throw new Error("plain_note_delivery_uncertain_check_thread_before_retrying");
+    // A replay of delivered findings must never start another correction or write another note.
+    if (checkpoint.composerPending && draft) {
+      await verifyDraftDiscussion(client, event);
+      const { thread } = await client.draftState(threadId);
+      if (!thread || thread.id !== threadId || thread.customer.id !== customerId)
+        throw new Error("plain_thread_customer_mismatch");
+      const latest = thread.timelineEntries.edges[0]?.node;
+      if (
+        thread.status !== "DONE" &&
+        latest?.id === draft.timelineEntryId &&
+        latest.actor.__typename === "CustomerActor" &&
+        Date.parse(latest.timestamp.iso8601) <= Date.parse(event.timestamp)
+      ) {
+        const result = await offerComposerDraft(options, event, threadId, draft);
+        if (result.composerPending)
+          throw new Error("plain_findings_delivered_composer_unconfirmed");
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
 async function writeFindings(
   options: ReplyOptions,
   event: PlainEvent,
@@ -704,39 +758,27 @@ async function writeFindings(
   threadId: string,
   customerId: string,
   note: string,
+  replyDigest: string,
+  composerPending: boolean,
 ) {
-  // Plain provides no note idempotency key. A persisted digest lets a retry reconcile an
-  // accepted write without storing customer text or putting a tracking marker in the note.
+  // Plain provides no note idempotency key. Keep the visible Markdown intact and bind
+  // the plain-text receipt to this execution and logical reply for uncertain acknowledgements.
   const { database, client } = options;
   const { agentExecutionId, attemptId } = input;
-  const reference = `\n\nInvestigation reference: ${agentExecutionId}`;
+  const reference = `\n\nInvestigation reference: ${agentExecutionId}/${replyDigest.slice(0, 12)}`;
   const plainText = attemptId ? note.slice(0, 10000 - reference.length) + reference : note;
   const digest = noteDigest(plainText);
-  if (attemptId) {
-    const execution = await database.findAgentExecutionById(agentExecutionId);
-    if (!execution) throw new Error("plain_output_attempt_unavailable");
-    for (const attempt of Object.values(execution.outputDeliveryAttempts)) {
-      if (!attempt.plainNoteDigest) continue;
-      if (
-        attempt.status === "succeeded" ||
-        (await client.hasInvestigationNote(
-          threadId,
-          customerId,
-          event.agentId,
-          event.timestamp,
-          attempt.plainNoteDigest,
-        ))
-      )
-        return;
-      throw new Error("plain_note_delivery_uncertain_check_thread_before_retrying");
-    }
-    await database.setPlainNoteDigest(agentExecutionId, attemptId, digest);
-  }
+  if (attemptId)
+    await database.setPlainNoteCheckpoint(agentExecutionId, attemptId, {
+      replyDigest,
+      noteDigest: digest,
+      composerPending,
+    });
   try {
     await client.createNote(threadId, customerId, note, attemptId ? plainText : undefined);
   } catch (error) {
     if (attemptId && error instanceof Error && error.message === "plain_mutation_rejected") {
-      await database.setPlainNoteDigest(agentExecutionId, attemptId, null);
+      await database.setPlainNoteCheckpoint(agentExecutionId, attemptId, null);
     } else if (
       await client.hasInvestigationNote(
         threadId,
@@ -813,6 +855,27 @@ export function createPlainReplyExecutor(options: ReplyOptions): OutputExecutor 
     const customerId = event.customerId;
     const lock = JSON.stringify(["plain-draft", event.workspaceId, event.agentId, threadId]);
     return options.database.withAdvisoryLock(lock, async () => {
+      const replyDigest = noteDigest(
+        JSON.stringify([
+          event.deliveryId,
+          content,
+          customerDraft?.timelineEntryId,
+          customerDraft?.markdown,
+          noDraftReason,
+        ]),
+      );
+      if (
+        await reconcileFindings(
+          options,
+          event,
+          input,
+          threadId,
+          customerId,
+          replyDigest,
+          customerDraft,
+        )
+      )
+        return;
       const result = await checkedDraftDelivery(
         { ...options, executionId: input.agentExecutionId },
         event,
@@ -830,7 +893,13 @@ export function createPlainReplyExecutor(options: ReplyOptions): OutputExecutor 
           ? outcomes[noDraftReason]
           : "No composer draft was supplied. Review the findings before replying.";
       }
-      const note = [result.notice, result.includeBody ? findings : undefined, omission]
+      const note = [
+        result.notice,
+        result.includeBody
+          ? findings.slice(0, omission ? 10000 - omission.length - 2 : 10000)
+          : undefined,
+        omission,
+      ]
         .filter(Boolean)
         .join("\n\n");
       if (!result.includeBody) return deliver(options, event, note);
@@ -842,7 +911,9 @@ export function createPlainReplyExecutor(options: ReplyOptions): OutputExecutor 
         input,
         threadId,
         customerId,
-        omission && note.length > 10000 ? findings : note,
+        note,
+        replyDigest,
+        result.composerPending === true,
       );
     });
   };

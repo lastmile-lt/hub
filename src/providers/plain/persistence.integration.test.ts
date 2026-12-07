@@ -88,14 +88,18 @@ describe("Plain inbox persistence", () => {
           new Date(),
         );
         assert.ok(attempt);
-        await database.setPlainNoteDigest(execution.id, attempt.id, "acknowledgement-uncertain");
+        await database.setPlainNoteCheckpoint(execution.id, attempt.id, {
+          replyDigest: "reply",
+          noteDigest: "acknowledgement-uncertain",
+          composerPending: false,
+        });
         await database.failAgentExecutionOutput(execution.id, attempt.id, new Date());
         await bundle.runtime.close();
         bundle = await open();
         database = createDatabase(bundle.runtime, bundle.locks);
         assert.equal(
           (await database.findAgentExecutionById(execution.id))?.outputDeliveryAttempts[attempt.id]
-            ?.plainNoteDigest,
+            ?.plainNote?.noteDigest,
           "acknowledgement-uncertain",
         );
         const retry = await database.beginAgentExecutionOutput(
@@ -105,11 +109,15 @@ describe("Plain inbox persistence", () => {
           new Date(),
         );
         assert.ok(retry);
-        await database.setPlainNoteDigest(execution.id, retry.id, "retry-digest");
-        await database.setPlainNoteDigest(execution.id, retry.id, null);
+        await database.setPlainNoteCheckpoint(execution.id, retry.id, {
+          replyDigest: "retry",
+          noteDigest: "retry-digest",
+          composerPending: true,
+        });
+        await database.setPlainNoteCheckpoint(execution.id, retry.id, null);
         assert.equal(
           (await database.findAgentExecutionById(execution.id))?.outputDeliveryAttempts[retry.id]
-            ?.plainNoteDigest,
+            ?.plainNote?.noteDigest,
           undefined,
         );
 
