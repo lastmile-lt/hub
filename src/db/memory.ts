@@ -22,6 +22,7 @@ import type {
   AgentExecutionRecord,
   AgentExecutionOutputAttempt,
   PlainNoteCheckpoint,
+  PlainCorrectionCheckpoint,
   AgentExecutionHubAcknowledgementInput,
   AgentExecutionHubAcknowledgements,
   Database,
@@ -2324,6 +2325,7 @@ class MemoryDatabase implements Database {
     outputType: string,
     maxOutputs: number | undefined,
     startedAt: Date,
+    replayKey?: string,
   ): Promise<AgentExecutionOutputAttempt | undefined> {
     const execution = this.agentExecutions.get(executionId);
     if (
@@ -2332,6 +2334,19 @@ class MemoryDatabase implements Database {
       (execution.status !== "spawning" && execution.status !== "running")
     ) {
       return undefined;
+    }
+    if (
+      replayKey &&
+      outputType === "plain.reply" &&
+      (execution.status === "running" || execution.status === "spawning")
+    ) {
+      const completed = Object.values(execution.outputDeliveryAttempts).find(
+        (previous) =>
+          previous.status === "succeeded" &&
+          previous.outputType === outputType &&
+          previous.plainNote?.replyDigest === replayKey,
+      );
+      if (completed) return completed;
     }
     const activeAttempts = Object.values(execution.outputDeliveryAttempts).filter(
       (attempt) =>
@@ -2363,6 +2378,24 @@ class MemoryDatabase implements Database {
     return attempt;
   }
 
+  async setPlainCorrectionCheckpoint(
+    executionId: string,
+    attemptId: string,
+    correction: PlainCorrectionCheckpoint,
+  ) {
+    const execution = this.agentExecutions.get(executionId);
+    const attempt = execution?.outputDeliveryAttempts[attemptId];
+    if (!execution || attempt?.status !== "pending" || attempt.outputType !== "plain.reply")
+      throw new Error("plain_output_attempt_unavailable");
+    this.agentExecutions.set(executionId, {
+      ...execution,
+      outputDeliveryAttempts: {
+        ...execution.outputDeliveryAttempts,
+        [attemptId]: { ...attempt, plainCorrection: correction },
+      },
+    });
+  }
+
   async setPlainNoteCheckpoint(
     executionId: string,
     attemptId: string,
@@ -2370,7 +2403,12 @@ class MemoryDatabase implements Database {
   ) {
     const execution = this.agentExecutions.get(executionId);
     const attempt = execution?.outputDeliveryAttempts[attemptId];
-    if (!execution || attempt?.status !== "pending" || attempt.outputType !== "plain.reply")
+    if (
+      !execution ||
+      !attempt ||
+      attempt.status === "failed" ||
+      attempt.outputType !== "plain.reply"
+    )
       throw new Error("plain_output_attempt_unavailable");
     const updated = { ...attempt };
     if (note === null) delete updated.plainNote;
@@ -2403,10 +2441,20 @@ class MemoryDatabase implements Database {
       }
       return undefined;
     }
+    const alreadyCounted =
+      attempt.plainNote &&
+      Object.values(execution.outputDeliveryAttempts).some(
+        (previous) =>
+          previous.status === "succeeded" &&
+          previous.plainNote?.replyDigest === attempt.plainNote?.replyDigest,
+      );
     const count = execution.outputEmissions[attempt.outputType] ?? 0;
     const updated: AgentExecutionRecord = {
       ...execution,
-      outputEmissions: { ...execution.outputEmissions, [attempt.outputType]: count + 1 },
+      outputEmissions: {
+        ...execution.outputEmissions,
+        [attempt.outputType]: count + (alreadyCounted ? 0 : 1),
+      },
       outputDeliveryAttempts: {
         ...execution.outputDeliveryAttempts,
         [attemptId]: { ...attempt, status: "succeeded", completedAt },

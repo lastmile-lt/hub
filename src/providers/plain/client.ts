@@ -368,8 +368,33 @@ export function createPlainClient(options: {
     const result = z
       .object({ data: z.unknown().optional(), errors: z.array(z.unknown()).optional() })
       .parse(payload);
-    if (result.errors?.length || result.data === undefined || result.data === null)
-      throw new Error("plain_graphql_error");
+    if (result.errors?.length) {
+      // Only export known error codes. Messages and extension data can contain customer text.
+      const error = z
+        .object({
+          extensions: z.object({
+            code: z.enum([
+              "FORBIDDEN",
+              "UNAUTHENTICATED",
+              "BAD_USER_INPUT",
+              "GRAPHQL_VALIDATION_FAILED",
+              "INTERNAL_SERVER_ERROR",
+            ]),
+          }),
+        })
+        .safeParse(result.errors[0]);
+      // A nested mutation-field error can follow an accepted write. Keep it uncertain.
+      const nested = result.errors.some(
+        (item) => z.object({ path: z.array(z.unknown()).min(2) }).safeParse(item).success,
+      );
+      if (nested && document.startsWith("mutation")) throw new Error("plain_graphql_error");
+      throw new Error(
+        error.success
+          ? `plain_graphql_${error.data.extensions.code.toLowerCase()}`
+          : "plain_graphql_error",
+      );
+    }
+    if (result.data === undefined || result.data === null) throw new Error("plain_graphql_error");
     return result.data;
   }
   async function mutate(

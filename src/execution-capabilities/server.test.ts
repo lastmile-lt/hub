@@ -714,6 +714,40 @@ describe("execution capability MCP boundary", () => {
     assert.equal(typeof fixture.outbound[0]?.attemptId, "string");
   });
 
+  it("admits a repair of a counted Plain delivery without spending another output slot", async () => {
+    const fixture = await capabilityFixture(
+      undefined,
+      "succeeded",
+      1,
+      undefined,
+      false,
+      ["plain.reply"],
+      replyOutputTool,
+      [
+        {
+          type: "plain.reply",
+          tool: { ...replyOutputTool, name: "plain_test_reply" },
+          replayKey: (_context, args) => z.string().parse(args["content"]),
+          execute: async (input) => {
+            assert.ok(input.attemptId);
+            await fixture.database.setPlainNoteCheckpoint(input.agentExecutionId, input.attemptId, {
+              replyDigest: z.string().parse(input.args["content"]),
+              noteDigest: "delivered",
+              composerPending: false,
+            });
+          },
+        },
+      ],
+    );
+    const send = (content: string) =>
+      fixture.call("tools/call", { name: "plain_test_reply", arguments: { content } });
+    assert.equal(ToolResultSchema.parse((await send("first")).result).isError, undefined);
+    assert.equal(ToolResultSchema.parse((await send("first")).result).isError, undefined);
+    assert.equal(ToolResultSchema.parse((await send("second")).result).isError, true);
+    const execution = await fixture.database.findAgentExecutionById(fixture.executionId);
+    assert.equal(execution?.outputEmissions["plain.reply"], 1);
+  });
+
   it("gives the reply executor a shareable link once the daemon agent is attached", async () => {
     const fixture = await capabilityFixture(undefined, "succeeded", 2);
     const reply = () =>

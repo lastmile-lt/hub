@@ -359,7 +359,7 @@ describe("Plain internal investigations", () => {
     assert.ok(note.endsWith("No composer draft needed."));
   });
 
-  it.each(["rejected", "accepted", "uncertain"] as const)(
+  it.each(["rejected", "forbidden", "accepted", "uncertain"] as const)(
     "reconciles a %s note write on retry after the composer succeeded",
     async (outcome) => {
       const { f, event, draft, thread } = await draftFixture();
@@ -376,6 +376,7 @@ describe("Plain internal investigations", () => {
       f.client.createNote = async (_thread, _customer, _markdown, plainText) => {
         writes++;
         if (writes === 1 && outcome === "rejected") throw new Error("plain_mutation_rejected");
+        if (writes === 1 && outcome === "forbidden") throw new Error("plain_http_403");
         if (outcome !== "uncertain") acceptedText = plainText;
         if (writes === 1) throw new Error("timeout after submit");
       };
@@ -410,7 +411,7 @@ describe("Plain internal investigations", () => {
       if (outcome === "accepted") thread.status = "DONE";
       if (outcome === "uncertain") await assert.rejects(run(), /plain_note_delivery_uncertain/u);
       else await run();
-      assert.equal(writes, outcome === "rejected" ? 2 : 1);
+      assert.equal(writes, outcome === "rejected" || outcome === "forbidden" ? 2 : 1);
       assert.equal(f.calls.filter(([kind]) => kind === "suggestion").length, 1);
       if (outcome === "rejected") {
         await run();
@@ -431,7 +432,7 @@ describe("Plain internal investigations", () => {
       triggerContext: null,
       outputContext: null,
     });
-    const readSuggestions = f.client.generatedReplies;
+    const readSuggestions = f.client.generatedReplies.bind(f.client);
     f.client.generatedReplies = async () => {
       throw new Error("plain_http_403");
     };
@@ -455,11 +456,56 @@ describe("Plain internal investigations", () => {
     await run();
     f.client.generatedReplies = readSuggestions;
     await run();
+    f.client.generatedReplies = async () => {
+      throw new Error("unexpected lookup after completed repair");
+    };
+    await run();
     assert.deepEqual(
       f.calls.map(([kind]) => kind),
       ["note", "suggestion"],
     );
   });
+  it("retains a correction launch across a rejected status note and a retry", async () => {
+    const { f, event, draft } = await correctionFixture();
+    f.client.workflowCoversMessage = async () => false;
+    const execution = await f.database.insertAgentExecution({
+      organizationId: f.binding.organizationId,
+      projectId: f.binding.projectId,
+      configurationRevisionId: f.external.configurationRevisionId,
+      machineId: null,
+      triggerContext: null,
+      outputContext: null,
+    });
+    const write = f.client.createNote.bind(f.client);
+    f.client.createNote = async () => {
+      throw new Error("plain_http_403");
+    };
+    const run = async () => {
+      const attempt = await f.database.beginAgentExecutionOutput(
+        execution.id,
+        "plain.reply",
+        undefined,
+        new Date(),
+      );
+      assert.ok(attempt);
+      await createPlainReplyExecutor({ ...f, draftWorkflowId: "wf_shared" })({
+        agentExecutionId: execution.id,
+        attemptId: attempt.id,
+        toolType: "plain.reply",
+        outputContext: { provider: "plain", ...f.binding, event },
+        args: { content: "Old findings", customerDraft: draft },
+      });
+    };
+    await assert.rejects(run(), /plain_note_delivery_unconfirmed/u);
+    f.client.createNote = write;
+    await run();
+    assert.deepEqual(
+      f.calls.map(([kind]) => kind),
+      ["rerun", "note"],
+    );
+    assert.doesNotMatch(String(f.calls[1]?.[3]), /Old findings/u);
+  });
+
   it("uses the same workflow-written draft in the private note and composer, once per message", async () => {
     const { f, draft, execute } = await draftFixture();
     await Promise.all([execute(), execute()]);

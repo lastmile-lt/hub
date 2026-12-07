@@ -9,6 +9,7 @@ import {
   createPlainProvider,
   createPlainReplyExecutor,
   plainReplyTool,
+  plainReplayKey,
   routePlainDraftInvestigations,
 } from "./provider.js";
 import { createPlainWebhookSource } from "./webhook.js";
@@ -215,6 +216,7 @@ export async function createPlainRegistration(options: {
       {
         type: "plain.reply",
         tool: plainReplyTool,
+        replayKey: plainReplayKey,
         available: outputContextProvider("plain"),
         execute: createPlainReplyExecutor(replyOptions),
       },

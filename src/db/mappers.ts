@@ -199,6 +199,7 @@ function toOutputDeliveryAttempts(
       continue;
     }
     const note = raw["plainNote"];
+    const correction = raw["plainCorrection"];
     attempts[id] = {
       id,
       outputType,
@@ -206,21 +207,31 @@ function toOutputDeliveryAttempts(
       startedAt,
       leaseExpiresAt,
       completedAt: completedAt!,
-      ...(isRecord(note) &&
-      typeof note["noteDigest"] === "string" &&
-      typeof note["replyDigest"] === "string" &&
-      typeof note["composerPending"] === "boolean"
-        ? {
-            plainNote: {
-              noteDigest: note["noteDigest"],
-              replyDigest: note["replyDigest"],
-              composerPending: note["composerPending"],
-            },
-          }
+      ...(isRecord(correction) &&
+      typeof correction["targetId"] === "string" &&
+      typeof correction["notice"] === "string"
+        ? { plainCorrection: { targetId: correction["targetId"], notice: correction["notice"] } }
         : {}),
+      ...plainNoteCheckpoint(note),
     };
   }
   return attempts;
+}
+
+function plainNoteCheckpoint(note: unknown) {
+  return isRecord(note) &&
+    typeof note["noteDigest"] === "string" &&
+    typeof note["replyDigest"] === "string" &&
+    typeof note["composerPending"] === "boolean"
+    ? {
+        plainNote: {
+          noteDigest: note["noteDigest"],
+          replyDigest: note["replyDigest"],
+          composerPending: note["composerPending"],
+          ...(note["discussionStatus"] === true ? { discussionStatus: true } : {}),
+        },
+      }
+    : {};
 }
 
 function toDate(value: unknown): Date | undefined {

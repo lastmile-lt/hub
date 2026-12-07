@@ -50,6 +50,14 @@ describe("Plain internal API client", () => {
       );
     }
   });
+  it("reports an allowlisted GraphQL code without an upstream error message", async () => {
+    const client = createPlainClient({
+      apiKey: "test",
+      fetch: async () =>
+        Response.json({ errors: [{ message: "private", extensions: { code: "FORBIDDEN" } }] }),
+    });
+    await assert.rejects(client.generatedReplies("t"), { message: "plain_graphql_forbidden" });
+  });
   it("does not retry ambiguous mutation failures", async () => {
     let attempts = 0;
     const client = createPlainClient({

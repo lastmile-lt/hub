@@ -131,7 +131,13 @@ export interface AgentExecutionRecord {
 
 export type AgentExecutionOutputAttemptStatus = "pending" | "succeeded" | "failed";
 
+export interface PlainCorrectionCheckpoint {
+  targetId: string;
+  notice: string;
+}
+
 export interface PlainNoteCheckpoint {
+  discussionStatus?: boolean;
   replyDigest: string;
   noteDigest: string;
   composerPending: boolean;
@@ -146,6 +152,7 @@ export interface AgentExecutionOutputAttempt {
   completedAt: Date | null;
   /** Digest of a Plain note submitted by this attempt, retained across uncertain acknowledgements. */
   plainNote?: PlainNoteCheckpoint;
+  plainCorrection?: PlainCorrectionCheckpoint;
 }
 
 export type HubAction = "interrupt" | "archive";
@@ -1542,7 +1549,13 @@ export interface Database {
     outputType: string,
     maxOutputs: number | undefined,
     startedAt: Date,
+    replayKey?: string,
   ): Promise<AgentExecutionOutputAttempt | undefined>;
+  setPlainCorrectionCheckpoint(
+    executionId: string,
+    attemptId: string,
+    correction: PlainCorrectionCheckpoint,
+  ): Promise<void>;
   setPlainNoteCheckpoint(
     executionId: string,
     attemptId: string,
