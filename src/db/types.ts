@@ -138,6 +138,8 @@ export interface AgentExecutionOutputAttempt {
   startedAt: Date;
   leaseExpiresAt: Date;
   completedAt: Date | null;
+  /** Digest of a Plain note submitted by this attempt, retained across uncertain acknowledgements. */
+  plainNoteDigest?: string;
 }
 
 export type HubAction = "interrupt" | "archive";
@@ -1535,6 +1537,7 @@ export interface Database {
     maxOutputs: number | undefined,
     startedAt: Date,
   ): Promise<AgentExecutionOutputAttempt | undefined>;
+  setPlainNoteDigest(executionId: string, attemptId: string, digest: string | null): Promise<void>;
   completeAgentExecutionOutput(
     executionId: string,
     attemptId: string,

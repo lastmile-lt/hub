@@ -1,7 +1,7 @@
 import { z } from "zod";
 import assert from "node:assert/strict";
 import { describe, it } from "vitest";
-import { createPlainClient } from "./client.js";
+import { createPlainClient, noteDigest } from "./client.js";
 describe("Plain internal API client", () => {
   it("sends internal-only mutations with credentials outside the model", async () => {
     const operations: unknown[] = [];
@@ -308,7 +308,7 @@ describe("Plain correction workflow provenance and coverage", () => {
       });
       assert.equal(
         await client.workflowCoversMessage("t", "wf", Date.parse(since)),
-        status !== "FAILED",
+        status === "RUNNING",
       );
       assert.deepEqual(seen, [
         { thread: "t", workflow: "wf", after: null },
@@ -438,5 +438,178 @@ describe("manual discussion provenance", () => {
     assert.equal(await lookup(author, "customer", "later"), null);
     assert.equal(await lookup({ __typename: "UserActor" }), null);
     assert.equal(await lookup({ ...author, systemId: "unrelated" }), null);
+  });
+});
+
+describe("Plain draft API contract", () => {
+  it("selects the most recent message independently of unavailable suggestions", async () => {
+    const client = createPlainClient({
+      apiKey: "test",
+      fetch: async (_url, init) => {
+        assert.ok(typeof init?.body === "string");
+        const { query } = z.object({ query: z.string() }).parse(JSON.parse(init.body));
+        if (query.includes("generatedReplies")) {
+          assert.doesNotMatch(query, /timelineEntries/u);
+          return Response.json({ data: { generatedReplies: null } });
+        }
+        assert.match(
+          query,
+          /timelineEntries\(first: 1, sortBy: \{field: TIMESTAMP, direction: DESC\}, filters: \{ isMessage: true \}/u,
+        );
+        return Response.json({
+          data: {
+            thread: {
+              id: "t",
+              customer: { id: "c" },
+              status: "TODO",
+              timelineEntries: {
+                edges: [
+                  {
+                    node: {
+                      id: "latest",
+                      timestamp: { iso8601: "2026-10-22T10:00:00Z" },
+                      actor: { __typename: "CustomerActor" },
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        });
+      },
+    });
+    assert.equal(
+      (await client.draftState("t")).thread?.timelineEntries.edges[0]?.node.id,
+      "latest",
+    );
+    await assert.rejects(client.generatedReplies("t"), /plain_generated_replies_unavailable/u);
+  });
+  it("takes the latest 50 text and attachment entries in chronological order", async () => {
+    const client = createPlainClient({
+      apiKey: "test",
+      fetch: async (_url, init) => {
+        assert.ok(typeof init?.body === "string");
+        const { query } = z.object({ query: z.string() }).parse(JSON.parse(init.body));
+        assert.match(
+          query,
+          /timelineEntries\(sortBy: \{field: TIMESTAMP, direction: ASC\}, last: 50\)/u,
+        );
+        return Response.json({
+          data: {
+            thread: {
+              id: "t",
+              title: "t",
+              customer: { id: "c", company: null, fullName: "customer" },
+              account: null,
+              timelineEntries: { edges: [], pageInfo: { hasPreviousPage: true } },
+            },
+          },
+        });
+      },
+    });
+    assert.equal((await client.thread("t")).timelineEntries.pageInfo.hasPreviousPage, true);
+    assert.equal(
+      (await client.messageFiles({ threadId: "t", discussionId: null })).complete,
+      false,
+    );
+  });
+  it("reconciles an accepted note using the thread, customer, agent and exact run reference", async () => {
+    const posted = "Findings\n\nInvestigation reference: run";
+    const since = "2026-10-22T10:00:00Z";
+    const client = createPlainClient({
+      apiKey: "test",
+      fetch: async (_url, init) => {
+        assert.ok(typeof init?.body === "string");
+        const { query, variables } = z
+          .object({
+            query: z.string(),
+            variables: z.object({ id: z.string(), after: z.string().nullable() }),
+          })
+          .parse(JSON.parse(init.body));
+        assert.match(query, /entryTypes: \[NOTE\]/u);
+        assert.equal(variables.id, "thread");
+        const first = variables.after === null;
+        return Response.json({
+          data: {
+            thread: {
+              id: "thread",
+              customer: { id: "customer" },
+              timelineEntries: {
+                edges: [
+                  {
+                    node: {
+                      timestamp: { iso8601: since },
+                      actor: { machineUserId: first ? "another" : "agent" },
+                      entry: { text: posted },
+                    },
+                  },
+                ],
+                pageInfo: { hasNextPage: first, endCursor: first ? "next" : null },
+              },
+            },
+          },
+        });
+      },
+    });
+    assert.equal(
+      await client.hasInvestigationNote("thread", "customer", "agent", since, noteDigest(posted)),
+      true,
+    );
+    assert.equal(
+      await client.hasInvestigationNote(
+        "thread",
+        "customer",
+        "agent",
+        since,
+        noteDigest("same findings, different run"),
+      ),
+      false,
+    );
+    await assert.rejects(
+      client.hasInvestigationNote("thread", "other", "agent", since, noteDigest(posted)),
+      /mismatch/u,
+    );
+  });
+  it("only accepts the exact discussion entity on the configured workflow's thread history", async () => {
+    const client = createPlainClient({
+      apiKey: "test",
+      fetch: async (_url, init) => {
+        assert.ok(typeof init?.body === "string");
+        const { variables } = z
+          .object({
+            variables: z.object({
+              thread: z.string(),
+              workflow: z.string(),
+              after: z.string().nullable(),
+            }),
+          })
+          .parse(JSON.parse(init.body));
+        assert.equal(variables.thread, "t");
+        assert.equal(variables.workflow, "wf");
+        const more = !variables.after;
+        return Response.json({
+          data: {
+            workflowExecutionsByEntity: {
+              edges: [
+                {
+                  node: {
+                    stepExecutions: [
+                      {
+                        entities: [
+                          { entityType: "SIDEKICK_DISCUSSION", entityId: more ? "other" : "ours" },
+                        ],
+                      },
+                    ],
+                  },
+                },
+              ],
+              pageInfo: { hasNextPage: more, endCursor: more ? "page2" : null },
+            },
+          },
+        });
+      },
+    });
+    assert.equal(await client.workflowOpenedDiscussion("t", "wf", "ours"), true);
+    assert.equal(await client.workflowOpenedDiscussion("t", "wf", "absent"), false);
   });
 });

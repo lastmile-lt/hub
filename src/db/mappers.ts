@@ -198,7 +198,17 @@ function toOutputDeliveryAttempts(
     ) {
       continue;
     }
-    attempts[id] = { id, outputType, status, startedAt, leaseExpiresAt, completedAt: completedAt! };
+    attempts[id] = {
+      id,
+      outputType,
+      status,
+      startedAt,
+      leaseExpiresAt,
+      completedAt: completedAt!,
+      ...(typeof raw["plainNoteDigest"] === "string"
+        ? { plainNoteDigest: raw["plainNoteDigest"] }
+        : {}),
+    };
   }
   return attempts;
 }

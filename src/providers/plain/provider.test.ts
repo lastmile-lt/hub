@@ -1,3 +1,4 @@
+import { noteDigest } from "./client.js";
 import { z } from "zod";
 import { DurableWorkflowEngine } from "../../workflows/engine.js";
 import assert from "node:assert/strict";
@@ -110,7 +111,8 @@ describe("Plain internal investigations", () => {
     };
     const generatedReplies: { timelineEntryId: string; createdBy: { machineUserId: string } }[] =
       [];
-    f.client.draftState = async () => ({ thread, generatedReplies });
+    f.client.draftState = async () => ({ thread });
+    f.client.generatedReplies = async () => generatedReplies;
     const send = f.client.addGeneratedReply.bind(f.client);
     f.client.addGeneratedReply = async (...args) => {
       await send(...args);
@@ -230,7 +232,14 @@ describe("Plain internal investigations", () => {
   it("posts a blocked workflow investigation as just the findings note", async () => {
     const { f, execute } = await workflowDiscussionFixture();
     await execute(false);
-    assert.deepEqual(f.calls, [["note", "t_example", "c_example", "Internal findings"]]);
+    assert.deepEqual(f.calls, [
+      [
+        "note",
+        "t_example",
+        "c_example",
+        "Internal findings\n\nNo composer draft was supplied. Review the findings before replying.",
+      ],
+    ]);
   });
   it("retains the draft in the findings note when composer delivery is uncertain", async () => {
     const { f, draft, execute } = await workflowDiscussionFixture();
@@ -265,6 +274,122 @@ describe("Plain internal investigations", () => {
     assert.equal(f.calls[1]?.[0], "discussion");
     assert.equal(f.calls.length, 2);
   });
+  for (const route of ["note", "discussion"] as const) {
+    it(`delivers Lithuanian findings and draft via ${route} and preserves both in the note on composer read failure`, async () => {
+      for (const readable of [true, false]) {
+        const { f, draft, execute } =
+          route === "note" ? await draftFixture() : await workflowDiscussionFixture();
+        draft.markdown = "Patikrinome užsakymą. Ar galite patikslinti prekės kodą?";
+        if (!readable)
+          f.client.generatedReplies = async () => {
+            throw new Error("plain_http_403");
+          };
+        await execute();
+        const notes = f.calls.filter(([kind]) => kind === "note");
+        assert.equal(notes.length, 1);
+        assert.match(String(notes[0]?.[3]), /Internal/u);
+        assert.deepEqual(
+          f.calls.filter(([kind]) => kind !== "note"),
+          readable ? [["suggestion", "t_example", "entry", draft.markdown]] : [],
+        );
+        if (!readable) {
+          assert.match(
+            String(notes[0]?.[3]),
+            /read existing composer suggestions \(plain_http_403\)/u,
+          );
+          assert.ok(String(notes[0]?.[3]).endsWith(draft.markdown));
+        }
+      }
+    });
+  }
+
+  it("recovers a manual workflow's identity for a correction only from its exact discussion", async () => {
+    for (const verified of [false, true]) {
+      const { f, message, first, execute } = await workflowDiscussionFixture();
+      first.createdBy.__typename = "UserActor";
+      f.client.manualDiscussionWorkflow = async () => ({ workflowId: null });
+      f.client.workflowOpenedDiscussion = async (...args) => {
+        assert.deepEqual(args, ["t_example", "wf_shared", "d_one"]);
+        return verified;
+      };
+      f.client.workflowCoversMessage = async () => false;
+      message.timestamp.iso8601 = "2026-10-22T10:01:00Z";
+      message.id = "corrected";
+      await execute();
+      assert.deepEqual(
+        f.calls.map(([kind]) => kind),
+        verified ? ["rerun", "discussion"] : ["discussion"],
+      );
+    }
+  });
+
+  it("checks freshness even for a marked note with no draft and no automatic rerun setting", async () => {
+    const { f, execute, message } = await draftFixture();
+    message.timestamp.iso8601 = "2026-10-22T10:01:00Z";
+    await execute(false);
+    assert.deepEqual(
+      f.calls.map(([kind]) => kind),
+      ["note"],
+    );
+    assert.match(String(f.calls[0]?.[3]), /discarded/u);
+    assert.doesNotMatch(String(f.calls[0]?.[3]), /Internal evidence/u);
+  });
+
+  it.each(["rejected", "accepted", "uncertain"] as const)(
+    "reconciles a %s note write on retry after the composer succeeded",
+    async (outcome) => {
+      const { f, event, draft } = await draftFixture();
+      const execution = await f.database.insertAgentExecution({
+        organizationId: f.binding.organizationId,
+        projectId: f.binding.projectId,
+        configurationRevisionId: f.external.configurationRevisionId,
+        machineId: null,
+        triggerContext: null,
+        outputContext: null,
+      });
+      let acceptedText: string | undefined;
+      let writes = 0;
+      f.client.createNote = async (_thread, _customer, _markdown, plainText) => {
+        writes++;
+        if (writes === 1 && outcome === "rejected") throw new Error("plain_mutation_rejected");
+        if (outcome !== "uncertain") acceptedText = plainText;
+        if (writes === 1) throw new Error("timeout after submit");
+      };
+      let visible = false;
+      f.client.hasInvestigationNote = async (_thread, _customer, _agent, _since, digest) => {
+        return !!acceptedText && visible && noteDigest(acceptedText) === digest;
+      };
+      const run = async () => {
+        const attempt = await f.database.beginAgentExecutionOutput(
+          execution.id,
+          "plain.reply",
+          undefined,
+          new Date(),
+        );
+        assert.ok(attempt);
+        try {
+          await createPlainReplyExecutor(f)({
+            agentExecutionId: execution.id,
+            attemptId: attempt.id,
+            toolType: "plain.reply",
+            outputContext: { provider: "plain", ...f.binding, event },
+            args: { content: "Findings", customerDraft: draft },
+          });
+          await f.database.completeAgentExecutionOutput(execution.id, attempt.id, new Date());
+        } catch (error) {
+          await f.database.failAgentExecutionOutput(execution.id, attempt.id, new Date());
+          throw error;
+        }
+      };
+      await assert.rejects(run(), /plain_note_delivery_unconfirmed/u);
+      visible = true;
+      if (outcome === "uncertain") await assert.rejects(run(), /plain_note_delivery_uncertain/u);
+      else await run();
+      assert.equal(writes, outcome === "rejected" ? 2 : 1);
+      assert.equal(f.calls.filter(([kind]) => kind === "suggestion").length, 1);
+    },
+  );
+
   it("uses the same workflow-written draft in the private note and composer, once per message", async () => {
     const { f, draft, execute } = await draftFixture();
     await Promise.all([execute(), execute()]);

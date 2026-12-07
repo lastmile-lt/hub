@@ -157,10 +157,12 @@ reply. A teammate chooses the suggestion, edits it, and sends it. A blocked inve
 an internal discussion, or a request that already has an answer uses just `content`.
 When the note was requested, the target message must already have existed. Hub checks the
 latest message again before posting. A closed thread, a newer customer or staff message, and an
-existing suggestion by this agent for the same message suppress the composer write. The note
+existing suggestion by this agent for the same message suppress the composer write. A deliberate redraft for that message leaves the earlier suggestion in the composer and puts the revised wording in the note. The note
 includes the reason. Hub withholds the obsolete findings and draft when the thread has changed
 or freshness cannot be checked. If adding a suggestion fails after the freshness check, the
-verified-at-check-time draft remains available in the private note.
+verified-at-check-time draft remains available in the private note. The same fallback applies when Hub cannot read existing suggestions. The note identifies which composer operation failed. For a marked request without a draft, the tool accepts `noDraftReason: "blocked"` or `"already_answered"` alongside the findings. Older content-only workflows receive a note explaining that no composer draft was supplied.
+
+Hub checks the latest public message across both customers and teammates. The text and attachment context includes the most recent 50 thread timeline entries. When a note write loses its acknowledgement, Hub checks its own prior note using the investigation reference in the plain-text representation. If the result is still uncertain, check the thread before starting another run.
 
 To share wording across initial and follow-up investigations, put your chosen action in one
 manual Plain workflow. Invoke that workflow from the existing Thread created workflow and from
@@ -186,6 +188,6 @@ message as a possible correction. It runs only while finishing an investigation,
 of the narrower Message added workflow used for later clarifications.
 
 Hub binds the rerun to the original unedited workflow note or the originating workflow discussion’s opening message, and the same customer and thread.
-Under a per-thread lock it checks for a covering Hub run, a queued or recent execution of the
-same workflow in Plain, or an existing suggestion for the latest message. The fresh workflow action takes the normal webhook path. If provenance, access or delivery is uncertain, the agent
+Under a per-thread lock it checks for a covering Hub run, a queued or active execution of the
+same workflow that started since the correction, or an existing suggestion for the latest message. A completed launcher by itself does not prove that Hub delivered anything. If a manually launched discussion lacks a workflow ID, Hub verifies its exact discussion ID in the configured workflow's step history. The fresh workflow action takes the normal webhook path. If provenance, access or delivery is uncertain, the agent
 leaves support a status note and avoids blindly retrying a non-idempotent remote request.

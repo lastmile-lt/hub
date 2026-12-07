@@ -96,6 +96,15 @@ export async function fixture(source: "plain.note" | "plain.discussion" = "plain
     async triggerWorkflow(...args) {
       calls.push(["rerun", ...args]);
     },
+    async generatedReplies() {
+      return [];
+    },
+    async hasInvestigationNote() {
+      return false;
+    },
+    async workflowOpenedDiscussion() {
+      return false;
+    },
     async draftState() {
       throw new Error("unexpected draft lookup");
     },
@@ -108,8 +117,8 @@ export async function fixture(source: "plain.note" | "plain.discussion" = "plain
     async sendDiscussionMessage(...args) {
       calls.push(["discussion", ...args]);
     },
-    async createNote(...args) {
-      calls.push(["note", ...args]);
+    async createNote(threadId, customerId, content) {
+      calls.push(["note", threadId, customerId, content]);
     },
     async setStatus(...args) {
       calls.push(["status", ...args]);

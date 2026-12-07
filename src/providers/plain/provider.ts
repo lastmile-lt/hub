@@ -1,3 +1,4 @@
+import { reportFailure } from "../../failures/index.js";
 import type { CompiledTrigger } from "../../config/compiler.js";
 import { z } from "zod";
 import type { Database, PlainEventBinding } from "../../db/types.js";
@@ -8,7 +9,12 @@ import type {
   TriggerProviderMatch,
 } from "../../triggers/index.js";
 import { matchesInputFilters, parseInvocation } from "../../triggers/invocation.js";
-import type { OutputExecutor, OutputToolDefinition } from "../../execution-capabilities/outputs.js";
+import type {
+  OutputExecutionInput,
+  OutputExecutor,
+  OutputToolDefinition,
+} from "../../execution-capabilities/outputs.js";
+import { noteDigest } from "./client.js";
 import type { PlainClient, PlainDiscussion, PlainFileMessage, PlainThread } from "./client.js";
 import { createPlainAttachmentResolver } from "./attachments.js";
 import { isSupportedImage, type ImageCandidate } from "../../attachments/images.js";
@@ -357,6 +363,7 @@ const customerDraftSchema = z
   .strict();
 
 type ReplyOptions = Pick<PlainProviderOptions, "database" | "client" | "binding"> & {
+  executionId?: string;
   draftWorkflowId?: string | undefined;
 };
 interface DraftDelivery {
@@ -409,11 +416,14 @@ async function verifyDraftDiscussion(client: PlainClient, event: PlainEvent) {
   )
     throw new Error("plain_discussion_unavailable");
 }
-async function draftWorkflow(client: PlainClient, event: PlainEvent) {
+async function draftWorkflow(client: PlainClient, event: PlainEvent, configuredId?: string) {
   if (event.source === "plain.discussion") {
     const origin = await discussionDraftOrigin(client, event);
-    return origin && (!event.customerId || origin.customerId === event.customerId)
-      ? origin.workflowId
+    if (!origin || (event.customerId && origin.customerId !== event.customerId)) return null;
+    if (origin.workflowId || !configuredId || !event.threadId || !event.discussionId)
+      return origin.workflowId;
+    return (await client.workflowOpenedDiscussion(event.threadId, configuredId, event.discussionId))
+      ? configuredId
       : null;
   }
   return event.threadId && event.customerId && event.noteId
@@ -440,7 +450,10 @@ async function activeDraftCutoff(options: ReplyOptions, event: PlainEvent): Prom
     )
       continue;
     const timestamp = Date.parse(other.timestamp);
-    if (timestamp > cutoff && (await draftWorkflow(client, other)) === draftWorkflowId)
+    if (
+      timestamp > cutoff &&
+      (await draftWorkflow(client, other, draftWorkflowId)) === draftWorkflowId
+    )
       cutoff = timestamp;
   }
   return cutoff;
@@ -474,7 +487,7 @@ export function routePlainDraftInvestigations(
           (!event.customerId || thread.customer.id === event.customerId) &&
           latest?.actor.__typename === "CustomerActor" &&
           Date.parse(latest.timestamp.iso8601) <= cutoff &&
-          (await draftWorkflow(options.client, event)) === workflowId
+          (await draftWorkflow(options.client, event, workflowId)) === workflowId
         )
           return;
       }
@@ -493,13 +506,16 @@ async function refreshAfterCorrection(
   const covered =
     "A newer customer message arrived. An investigation already covers it. The previous draft was discarded.";
   const workflowId = options.draftWorkflowId;
-  if (!workflowId || !event.customerId) return manual;
+  if (!workflowId) return manual + " Hub automatic reruns require PLAIN_HUB_DRAFT_WORKFLOW_ID.";
+  if (!event.customerId) return manual;
   const { client } = options;
+  let stage = "workflow_origin";
   try {
-    if ((await draftWorkflow(client, event)) !== workflowId) return manual;
+    if ((await draftWorkflow(client, event, workflowId)) !== workflowId) return manual;
     // Looking up provenance may span several pages. Reconcile against the current thread
     // before scheduling work; a teammate may already have answered in the meantime.
-    const { thread, generatedReplies } = await client.draftState(threadId);
+    stage = "thread_timeline";
+    const { thread } = await client.draftState(threadId);
     if (!thread || thread.id !== threadId || thread.customer.id !== event.customerId)
       return "The thread changed. The previous draft was discarded. Check the thread before rerunning.";
     const latest = thread.timelineEntries.edges[0]?.node;
@@ -509,18 +525,22 @@ async function refreshAfterCorrection(
       Date.parse(latest.timestamp.iso8601) <= Date.parse(event.timestamp)
     )
       return "The latest message no longer needs this correction run. The previous draft was discarded.";
+    stage = "generated_replies";
     if (
-      generatedReplies.some(
+      (await client.generatedReplies(threadId)).some(
         (reply) =>
           reply.timelineEntryId === latest.id && reply.createdBy.machineUserId === event.agentId,
       )
     )
       return covered;
+    stage = "active_investigations";
     const since = Date.parse(latest.timestamp.iso8601);
     if ((await activeDraftCutoff(options, event)) >= since) return covered;
-    if (await client.workflowCoversMessage(threadId, workflowId, since)) return covered;
-  } catch {
-    return "A newer customer message arrived. The previous draft was discarded. Hub could not verify the originating workflow or its runs. Check its history before rerunning.";
+    stage = "workflow_history";
+    if (await client.workflowCoversMessage(threadId, workflowId, since))
+      return "A fresh workflow launch is pending for the corrected message. The previous draft was discarded.";
+  } catch (error) {
+    return `A newer customer message arrived. The previous draft was discarded. Hub could not verify ${stage} (${deliveryFailure(stage, error, options.executionId)}). Check the shared workflow before rerunning.`;
   }
   await assertNotStopped(options, event);
   try {
@@ -537,72 +557,83 @@ async function prepareDraftDelivery(
   event: PlainEvent,
   threadId: string,
   draft?: z.infer<typeof customerDraftSchema>,
+  expectedTarget?: string,
 ): Promise<DraftDelivery> {
-  const lock = JSON.stringify(["plain-draft", event.workspaceId, event.agentId, threadId]);
-  return options.database.withAdvisoryLock(lock, async () => {
+  try {
     await verifyDraftDiscussion(options.client, event);
-    const state = await options.client.draftState(threadId);
-    const thread = state.thread;
-    if (!thread || thread.id !== threadId || thread.customer.id !== event.customerId)
-      throw new Error("plain_thread_customer_mismatch");
-    const latest = thread.timelineEntries.edges[0]?.node;
-    const cutoff = Date.parse(event.timestamp);
-    if (
-      thread.status !== "DONE" &&
-      latest?.actor.__typename === "CustomerActor" &&
-      Date.parse(latest.timestamp.iso8601) > cutoff
-    ) {
-      const notice = state.generatedReplies.some(
-        (reply) =>
-          reply.timelineEntryId === latest.id && reply.createdBy.machineUserId === event.agentId,
-      )
-        ? "The latest customer message already has this agent’s suggestion. The previous draft was discarded."
-        : await refreshAfterCorrection(options, event, threadId);
-      return { includeBody: false, notice };
-    }
-    if (!draft) {
-      if (thread.status === "DONE" || (latest && Date.parse(latest.timestamp.iso8601) > cutoff))
-        return {
-          includeBody: false,
-          notice: "Investigation output skipped. The thread closed or received a newer reply.",
-        };
-      return { includeBody: true };
-    }
-    if (
-      thread.status === "DONE" ||
-      latest?.id !== draft.timelineEntryId ||
-      latest.actor.__typename !== "CustomerActor"
-    ) {
-      return {
-        includeBody: false,
-        notice:
-          "Composer suggestion skipped. The thread closed or the draft no longer targets its latest customer message.",
-      };
-    }
-    if (
-      state.generatedReplies.some(
-        (reply) =>
-          reply.timelineEntryId === latest.id && reply.createdBy.machineUserId === event.agentId,
-      )
+  } catch (error) {
+    if (error instanceof Error && error.message === "plain_discussion_unavailable") throw error;
+    return {
+      includeBody: false,
+      notice: `Hub could not verify the workflow discussion (${deliveryFailure("discussion", error, options.executionId)}). Check discussion access before rerunning.`,
+    };
+  }
+  const { thread } = await options.client.draftState(threadId);
+
+  if (!thread || thread.id !== threadId || thread.customer.id !== event.customerId)
+    throw new Error("plain_thread_customer_mismatch");
+  const latest = thread.timelineEntries.edges[0]?.node;
+  const newer = latest && Date.parse(latest.timestamp.iso8601) > Date.parse(event.timestamp);
+  if (thread.status === "DONE")
+    return { includeBody: false, notice: "Composer suggestion skipped. The thread closed." };
+  if (newer && latest.actor.__typename === "CustomerActor") {
+    return { includeBody: false, notice: await refreshAfterCorrection(options, event, threadId) };
+  }
+  const targetId = draft?.timelineEntryId ?? expectedTarget;
+  if (
+    newer ||
+    (targetId && (latest?.id !== targetId || latest.actor.__typename !== "CustomerActor"))
+  ) {
+    return {
+      includeBody: false,
+      notice:
+        "Composer suggestion skipped. The draft no longer targets the latest customer message.",
+    };
+  }
+  if (!draft) return { includeBody: true };
+  return offerComposerDraft(options, event, threadId, draft);
+}
+
+async function offerComposerDraft(
+  options: ReplyOptions,
+  event: PlainEvent,
+  threadId: string,
+  draft: z.infer<typeof customerDraftSchema>,
+): Promise<DraftDelivery> {
+  let existing;
+  try {
+    existing = await options.client.generatedReplies(threadId);
+  } catch (error) {
+    return {
+      includeBody: true,
+      includeDraftInNote: true,
+      notice: `Hub could not read existing composer suggestions (${deliveryFailure("generated_replies", error, options.executionId)}). The draft is in this note for review.`,
+    };
+  }
+  if (
+    existing.some(
+      (reply) =>
+        reply.timelineEntryId === draft.timelineEntryId &&
+        reply.createdBy.machineUserId === event.agentId,
     )
-      return {
-        includeBody: true,
-        includeDraftInNote: true,
-        notice: "The composer already has this agent’s suggestion for this customer message.",
-      };
-    await assertNotStopped(options, event);
-    try {
-      await options.client.addGeneratedReply(threadId, latest.id, draft.markdown);
-      return { includeBody: true };
-    } catch {
-      return {
-        includeBody: true,
-        includeDraftInNote: true,
-        notice:
-          "Could not confirm the composer suggestion. Check Plain access to create generated replies. The draft is below.",
-      };
-    }
-  });
+  )
+    return {
+      includeBody: true,
+      includeDraftInNote: true,
+      notice:
+        "The composer still contains this agent’s earlier suggestion. The wording from this investigation is below.",
+    };
+  await assertNotStopped(options, event);
+  try {
+    await options.client.addGeneratedReply(threadId, draft.timelineEntryId, draft.markdown);
+    return { includeBody: true };
+  } catch (error) {
+    return {
+      includeBody: true,
+      includeDraftInNote: true,
+      notice: `Could not confirm the composer write (${deliveryFailure("add_generated_reply", error, options.executionId)}). The draft is below.`,
+    };
+  }
 }
 
 async function checkedDraftDelivery(
@@ -616,7 +647,13 @@ async function checkedDraftDelivery(
     if (customerDraft && result.includeBody) {
       // The composer and note are separate API writes. A correction can arrive while
       // submitting the suggestion. Check again before exposing the draft in the note.
-      const current = await prepareDraftDelivery(options, event, threadId);
+      const current = await prepareDraftDelivery(
+        options,
+        event,
+        threadId,
+        undefined,
+        customerDraft.timelineEntryId,
+      );
       if (!current.includeBody) return current;
     }
     return result;
@@ -632,10 +669,91 @@ async function checkedDraftDelivery(
       throw error;
     return {
       includeBody: false,
-      notice:
-        "Hub could not verify the latest thread message. Check the thread and generated-reply read permissions before rerunning the investigation.",
+      notice: `Hub could not verify the latest thread message (${deliveryFailure("thread_timeline", error, options.executionId)}). Check the thread timeline before rerunning.`,
     };
   }
+}
+
+function deliveryFailure(stage: string, error: unknown, executionId?: string): string {
+  const code = plainFailureCode(error);
+  reportFailure(new Error(code), {
+    component: "plain",
+    operation: `plain.delivery.${stage}`,
+    ...(executionId ? { executionId } : {}),
+  });
+  return code;
+}
+
+function plainFailureCode(error: unknown): string {
+  if (error instanceof z.ZodError) return "invalid_response";
+  if (
+    error instanceof Error &&
+    /^plain_(?:http_\d{3}|graphql_error|response_invalid|response_too_large|generated_replies_unavailable|mutation_rejected|mutation_error)$/.test(
+      error.message,
+    )
+  )
+    return error.message;
+  if (error instanceof Error && error.name === "TimeoutError") return "timeout";
+  return "request_failed";
+}
+
+async function writeFindings(
+  options: ReplyOptions,
+  event: PlainEvent,
+  input: OutputExecutionInput,
+  threadId: string,
+  customerId: string,
+  note: string,
+) {
+  // Plain provides no note idempotency key. A persisted digest lets a retry reconcile an
+  // accepted write without storing customer text or putting a tracking marker in the note.
+  const { database, client } = options;
+  const { agentExecutionId, attemptId } = input;
+  const reference = `\n\nInvestigation reference: ${agentExecutionId}`;
+  const plainText = attemptId ? note.slice(0, 10000 - reference.length) + reference : note;
+  const digest = noteDigest(plainText);
+  if (attemptId) {
+    const execution = await database.findAgentExecutionById(agentExecutionId);
+    if (!execution) throw new Error("plain_output_attempt_unavailable");
+    for (const attempt of Object.values(execution.outputDeliveryAttempts)) {
+      if (!attempt.plainNoteDigest) continue;
+      if (
+        attempt.status === "succeeded" ||
+        (await client.hasInvestigationNote(
+          threadId,
+          customerId,
+          event.agentId,
+          event.timestamp,
+          attempt.plainNoteDigest,
+        ))
+      )
+        return;
+      throw new Error("plain_note_delivery_uncertain_check_thread_before_retrying");
+    }
+    await database.setPlainNoteDigest(agentExecutionId, attemptId, digest);
+  }
+  try {
+    await client.createNote(threadId, customerId, note, attemptId ? plainText : undefined);
+  } catch (error) {
+    if (attemptId && error instanceof Error && error.message === "plain_mutation_rejected") {
+      await database.setPlainNoteDigest(agentExecutionId, attemptId, null);
+    } else if (
+      await client.hasInvestigationNote(
+        threadId,
+        customerId,
+        event.agentId,
+        event.timestamp,
+        digest,
+      )
+    )
+      return;
+    // Upstream errors can contain customer data. Surface only the classified failure.
+    throw noteWriteFailure(error);
+  }
+}
+
+function noteWriteFailure(error: unknown) {
+  return new Error(`plain_note_delivery_unconfirmed_${deliveryFailure("create_note", error)}`);
 }
 
 export const plainReplyTool: OutputToolDefinition = {
@@ -646,6 +764,12 @@ export const plainReplyTool: OutputToolDefinition = {
     type: "object",
     properties: {
       content: { type: "string", minLength: 1, maxLength: 10000 },
+      noDraftReason: {
+        type: "string",
+        enum: ["blocked", "already_answered"],
+        description:
+          "For a marked investigation with no customerDraft, indicate why and explain it in content.",
+      },
       customerDraft: {
         type: "object",
         description:
@@ -664,35 +788,63 @@ export const plainReplyTool: OutputToolDefinition = {
 };
 export function createPlainReplyExecutor(options: ReplyOptions): OutputExecutor {
   return async (input) => {
-    const { content, customerDraft } = z
+    const { content, customerDraft, noDraftReason } = z
       .object({
         content: z.string().min(1).max(10000),
         customerDraft: customerDraftSchema.optional(),
+        noDraftReason: z.enum(["blocked", "already_answered"]).optional(),
       })
       .strict()
       .parse(input.args);
+    if (customerDraft && noDraftReason) throw new Error("plain_conflicting_draft_outcome");
     const context = outputSchema.parse(input.outputContext);
     await assertReplyBinding(options, context);
     const event = context.event;
     const discussionDraft =
       event.source === "plain.discussion" && !!event.discussionId && !!event.customerId;
     const optedIn = requestsDraft(event) && (event.source === "plain.note" || discussionDraft);
-    if (customerDraft === undefined && !(optedIn && (discussionDraft || options.draftWorkflowId)))
-      return deliver(options, event, content);
+    if (customerDraft === undefined && !optedIn) return deliver(options, event, content);
     if (!optedIn || !event.threadId || !event.customerId)
       throw new Error("plain_draft_requires_opted_in_thread");
     const body = customerDraft ? `${content}\n\n${customerDraft.markdown}` : content;
     if (customerDraft && body.length > 9800)
       throw new Error("plain_combined_note_and_draft_exceeds_9800");
-    const result = await checkedDraftDelivery(options, event, event.threadId, customerDraft);
-    const findings = discussionDraft && !result.includeDraftInNote ? content : body;
-    const note = [result.notice, result.includeBody ? findings : undefined]
-      .filter(Boolean)
-      .join("\n\n");
-    if (!result.includeBody) return deliver(options, event, note);
-    await verifyDraftDiscussion(options.client, event);
-    await assertNotStopped(options, event);
-    await options.client.createNote(event.threadId, event.customerId, note);
+    const threadId = event.threadId;
+    const customerId = event.customerId;
+    const lock = JSON.stringify(["plain-draft", event.workspaceId, event.agentId, threadId]);
+    return options.database.withAdvisoryLock(lock, async () => {
+      const result = await checkedDraftDelivery(
+        { ...options, executionId: input.agentExecutionId },
+        event,
+        threadId,
+        customerDraft,
+      );
+      const findings = discussionDraft && !result.includeDraftInNote ? content : body;
+      let omission;
+      if (!customerDraft && result.includeBody) {
+        const outcomes = {
+          blocked: "Composer draft blocked.",
+          already_answered: "Already answered. No composer draft needed.",
+        };
+        omission = noDraftReason
+          ? outcomes[noDraftReason]
+          : "No composer draft was supplied. Review the findings before replying.";
+      }
+      const note = [result.notice, result.includeBody ? findings : undefined, omission]
+        .filter(Boolean)
+        .join("\n\n");
+      if (!result.includeBody) return deliver(options, event, note);
+      await verifyDraftDiscussion(options.client, event);
+      await assertNotStopped(options, event);
+      await writeFindings(
+        options,
+        event,
+        input,
+        threadId,
+        customerId,
+        omission && note.length > 10000 ? findings : note,
+      );
+    });
   };
 }
 

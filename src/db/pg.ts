@@ -2461,6 +2461,18 @@ class PgDatabase implements Database {
     }
   }
 
+  async setPlainNoteDigest(executionId: string, attemptId: string, digest: string | null) {
+    const result = await this.pool.query(
+      `update agent_executions set output_delivery_attempts =
+         case when $3::text is null then output_delivery_attempts #- array[$2, 'plainNoteDigest']
+           else jsonb_set(output_delivery_attempts, array[$2, 'plainNoteDigest'], to_jsonb($3::text)) end
+       where id = $1 and output_delivery_attempts -> $2 ->> 'outputType' = 'plain.reply'
+         and output_delivery_attempts -> $2 ->> 'status' = 'pending' returning id`,
+      [executionId, attemptId, digest],
+    );
+    if (!result.rows.length) throw new Error("plain_output_attempt_unavailable");
+  }
+
   async completeAgentExecutionOutput(
     executionId: string,
     attemptId: string,
