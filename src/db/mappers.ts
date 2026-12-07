@@ -207,17 +207,25 @@ function toOutputDeliveryAttempts(
       startedAt,
       leaseExpiresAt,
       completedAt: completedAt!,
-      ...(isRecord(correction) &&
-      typeof correction["targetId"] === "string" &&
-      typeof correction["notice"] === "string"
-        ? { plainCorrection: { targetId: correction["targetId"], notice: correction["notice"] } }
-        : {}),
+      ...plainCorrectionCheckpoint(correction),
       ...plainNoteCheckpoint(note),
     };
   }
   return attempts;
 }
 
+function plainCorrectionCheckpoint(value: unknown) {
+  if (!isRecord(value)) return {};
+  const { handoffKey, submittedAt, targetId, notice } = value;
+  if (
+    typeof handoffKey !== "string" ||
+    typeof submittedAt !== "string" ||
+    typeof targetId !== "string" ||
+    typeof notice !== "string"
+  )
+    return {};
+  return { plainCorrection: { handoffKey, submittedAt, targetId, notice } };
+}
 function plainNoteCheckpoint(note: unknown) {
   return isRecord(note) &&
     typeof note["noteDigest"] === "string" &&

@@ -346,19 +346,23 @@ describe("Plain internal investigations", () => {
     assert.match(String(f.calls[0]?.[3]), /already covers/u);
   });
 
-  it("preserves the explicit omission reason on a maximum-length findings note", async () => {
+  it("requests shorter findings instead of truncating an over-limit blocked note", async () => {
     const { f, event } = await draftFixture();
-    await createPlainReplyExecutor(f)({
-      agentExecutionId: "id",
-      toolType: "plain.reply",
-      outputContext: { provider: "plain", ...f.binding, event },
-      args: { content: "x".repeat(10000), noDraftReason: "already_answered" },
-    });
-    const note = String(f.calls[0]?.[3]);
-    assert.equal(note.length, 10000);
-    assert.ok(note.endsWith("No composer draft needed."));
+    const send = (content: string) =>
+      createPlainReplyExecutor(f)({
+        agentExecutionId: "id",
+        toolType: "plain.reply",
+        outputContext: { provider: "plain", ...f.binding, event },
+        args: { content, noDraftReason: "already_answered" },
+      });
+    const status = "Already answered. No composer draft needed.";
+    const limit = 10000 - status.length - 2;
+    await assert.rejects(send("x".repeat(limit + 1)), /plain_shorten_findings/u);
+    assert.deepEqual(f.calls, []);
+    const content = "x".repeat(limit - 3) + "END";
+    await send(content);
+    assert.equal(f.calls[0]?.[3], content + "\n\n" + status);
   });
-
   it.each(["rejected", "forbidden", "accepted", "uncertain"] as const)(
     "reconciles a %s note write on retry after the composer succeeded",
     async (outcome) => {
@@ -506,6 +510,84 @@ describe("Plain internal investigations", () => {
     assert.doesNotMatch(String(f.calls[1]?.[3]), /Old findings/u);
   });
 
+  it("can retry a workflow discussion status after a preflight read failed before submission", async () => {
+    const { f, message, draft, match } = await workflowDiscussionFixture();
+    const context = await match();
+    message.id = "newer";
+    message.timestamp.iso8601 = "2026-10-22T10:01:00Z";
+    f.client.workflowCoversMessage = async () => false;
+    const execution = await f.database.insertAgentExecution({
+      organizationId: f.binding.organizationId,
+      projectId: f.binding.projectId,
+      configurationRevisionId: f.external.configurationRevisionId,
+      machineId: null,
+      triggerContext: null,
+      outputContext: null,
+    });
+    const getDiscussion = f.client.discussion.bind(f.client);
+    f.client.discussion = async () => {
+      throw new Error("temporary read timeout");
+    };
+    const run = async () => {
+      const attempt = await f.database.beginAgentExecutionOutput(
+        execution.id,
+        "plain.reply",
+        undefined,
+        new Date(),
+      );
+      assert.ok(attempt);
+      try {
+        await createPlainReplyExecutor({ ...f, draftWorkflowId: "wf_shared" })({
+          agentExecutionId: execution.id,
+          attemptId: attempt.id,
+          toolType: "plain.reply",
+          outputContext: context,
+          args: { content: "Old", customerDraft: draft },
+        });
+      } catch (error) {
+        await f.database.failAgentExecutionOutput(execution.id, attempt.id, new Date());
+        throw error;
+      }
+    };
+    await assert.rejects(run(), /temporary read timeout/u);
+    f.client.discussion = getDiscussion;
+    await run();
+    assert.deepEqual(
+      f.calls.map(([kind]) => kind),
+      ["rerun", "discussion"],
+    );
+  });
+  it("coalesces two distinct finishing executions while a completed correction launcher is handing off its webhook", async () => {
+    const { f, event, draft } = await correctionFixture();
+    f.client.workflowCoversMessage = async () => false;
+    const run = async () => {
+      const execution = await f.database.insertAgentExecution({
+        organizationId: f.binding.organizationId,
+        projectId: f.binding.projectId,
+        configurationRevisionId: f.external.configurationRevisionId,
+        machineId: null,
+        triggerContext: null,
+        outputContext: null,
+      });
+      const attempt = await f.database.beginAgentExecutionOutput(
+        execution.id,
+        "plain.reply",
+        1,
+        new Date(),
+      );
+      assert.ok(attempt);
+      await createPlainReplyExecutor({ ...f, draftWorkflowId: "wf_shared" })({
+        agentExecutionId: execution.id,
+        attemptId: attempt.id,
+        toolType: "plain.reply",
+        outputContext: { provider: "plain", ...f.binding, event },
+        args: { content: "Old", customerDraft: draft },
+      });
+    };
+    await Promise.all([run(), run()]);
+    assert.equal(f.calls.filter(([kind]) => kind === "rerun").length, 1);
+    assert.ok(f.calls.some((call) => String(call[3]).includes("recently requested")));
+  });
   it("uses the same workflow-written draft in the private note and composer, once per message", async () => {
     const { f, draft, execute } = await draftFixture();
     await Promise.all([execute(), execute()]);

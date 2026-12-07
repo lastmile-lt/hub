@@ -93,6 +93,13 @@ describe("Plain inbox persistence", () => {
           noteDigest: "acknowledgement-uncertain",
           composerPending: false,
         });
+        const submittedAt = new Date();
+        await database.setPlainCorrectionCheckpoint(execution.id, attempt.id, {
+          handoffKey: "workflow-thread-target",
+          submittedAt: submittedAt.toISOString(),
+          targetId: "target",
+          notice: "requested",
+        });
         await database.failAgentExecutionOutput(execution.id, attempt.id, new Date());
         await bundle.runtime.close();
         bundle = await open();
@@ -101,6 +108,26 @@ describe("Plain inbox persistence", () => {
           (await database.findAgentExecutionById(execution.id))?.outputDeliveryAttempts[attempt.id]
             ?.plainNote?.noteDigest,
           "acknowledgement-uncertain",
+        );
+        assert.equal(
+          await database.hasRecentPlainCorrection(
+            binding.projectId,
+            "workflow-thread-target",
+            submittedAt,
+          ),
+          true,
+        );
+        assert.equal(
+          await database.hasRecentPlainCorrection(binding.projectId, "other-target", submittedAt),
+          false,
+        );
+        assert.equal(
+          await database.hasRecentPlainCorrection(
+            binding.projectId,
+            "workflow-thread-target",
+            new Date(submittedAt.getTime() + 1),
+          ),
+          false,
         );
         const retry = await database.beginAgentExecutionOutput(
           execution.id,

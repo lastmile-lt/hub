@@ -132,6 +132,8 @@ export interface AgentExecutionRecord {
 export type AgentExecutionOutputAttemptStatus = "pending" | "succeeded" | "failed";
 
 export interface PlainCorrectionCheckpoint {
+  handoffKey: string;
+  submittedAt: string;
   targetId: string;
   notice: string;
 }
@@ -1551,6 +1553,7 @@ export interface Database {
     startedAt: Date,
     replayKey?: string,
   ): Promise<AgentExecutionOutputAttempt | undefined>;
+  hasRecentPlainCorrection(projectId: string, handoffKey: string, since: Date): Promise<boolean>;
   setPlainCorrectionCheckpoint(
     executionId: string,
     attemptId: string,

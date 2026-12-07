@@ -306,7 +306,12 @@ export interface PlainClient {
     since: string,
     digest: string,
   ): Promise<boolean>;
-  triggerWorkflow(threadId: string, workflowId: string, agentId: string): Promise<void>;
+  triggerWorkflow(
+    threadId: string,
+    workflowId: string,
+    agentId: string,
+    beforeSubmit?: () => Promise<void>,
+  ): Promise<void>;
   draftState(threadId: string): Promise<z.infer<typeof draftStateSchema>>;
   addGeneratedReply(threadId: string, timelineEntryId: string, markdown: string): Promise<void>;
   identity(): Promise<{ workspaceId: string; agentId: string }>;
@@ -633,7 +638,7 @@ export function createPlainClient(options: {
       } while (after);
       return false;
     },
-    async triggerWorkflow(threadId, workflowId, agentId) {
+    async triggerWorkflow(threadId, workflowId, agentId, beforeSubmit) {
       // The workflow is editable in Plain. Verify the published revision, including when
       // an unpublished edit differs from it, before letting it act on the customer thread.
       const { workflow } = publishedWorkflow.parse(
@@ -683,6 +688,7 @@ export function createPlainClient(options: {
           .safeParse(JSON.parse(step.payload)).success
       )
         throw new Error("plain_draft_workflow_not_internal_draft");
+      await beforeSubmit?.();
       await mutate("triggerWorkflow", "TriggerWorkflowInput", { threadId, workflowId });
     },
     async draftState(threadId) {

@@ -2477,6 +2477,18 @@ class PgDatabase implements Database {
     }
   }
 
+  async hasRecentPlainCorrection(projectId: string, handoffKey: string, since: Date) {
+    const result = await this.pool.query(
+      `select 1 from agent_executions e
+      where project_id=$1 and (completed_at is null or completed_at >= $3::timestamptz)
+        and exists (select 1 from jsonb_each(e.output_delivery_attempts) as a
+          where a.value->'plainCorrection'->>'handoffKey'=$2
+          and a.value->'plainCorrection'->>'submittedAt' >= $4)
+      limit 1`,
+      [projectId, handoffKey, since, since.toISOString()],
+    );
+    return result.rows.length > 0;
+  }
   async setPlainCorrectionCheckpoint(
     executionId: string,
     attemptId: string,

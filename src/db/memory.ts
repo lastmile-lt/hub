@@ -2378,6 +2378,18 @@ class MemoryDatabase implements Database {
     return attempt;
   }
 
+  async hasRecentPlainCorrection(projectId: string, handoffKey: string, since: Date) {
+    const cutoff = since.toISOString();
+    return [...this.agentExecutions.values()].some(
+      (e) =>
+        e.projectId === projectId &&
+        (!e.completedAt || e.completedAt >= since) &&
+        Object.values(e.outputDeliveryAttempts).some(
+          (a) =>
+            a.plainCorrection?.handoffKey === handoffKey && a.plainCorrection.submittedAt >= cutoff,
+        ),
+    );
+  }
   async setPlainCorrectionCheckpoint(
     executionId: string,
     attemptId: string,

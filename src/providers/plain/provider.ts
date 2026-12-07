@@ -510,26 +510,46 @@ async function requestCorrection(
     "A newer customer message arrived. The previous draft was discarded. Check the shared workflow’s run history and rerun only if no investigation was queued.";
   const requested =
     "A newer customer message arrived. The previous draft was discarded and a fresh investigation was requested.";
+  const handoffKey = noteDigest(
+    JSON.stringify([event.workspaceId, event.agentId, threadId, workflowId, targetId]),
+  );
+  // The launcher can finish before its signed event reaches Hub. Share the short
+  // handoff across finishing investigations under their existing thread lock.
+  const now = new Date();
+  const checkpoint = { handoffKey, submittedAt: now.toISOString(), targetId };
   if (executionId && attemptId) {
     const execution = await database.findAgentExecutionById(executionId);
     if (!execution) throw new Error("plain_output_attempt_unavailable");
     for (const previous of Object.values(execution.outputDeliveryAttempts)) {
-      if (previous.plainCorrection?.targetId === targetId) return previous.plainCorrection.notice;
+      if (previous.plainCorrection?.handoffKey === handoffKey)
+        return previous.plainCorrection.notice;
     }
-    await database.setPlainCorrectionCheckpoint(executionId, attemptId, {
-      targetId,
-      notice: uncertain,
-    });
+    if (
+      await database.hasRecentPlainCorrection(
+        options.binding.projectId,
+        handoffKey,
+        new Date(now.getTime() - 60_000),
+      )
+    )
+      return "Hub recently requested the shared workflow for this correction. The previous draft was discarded. Check the workflow history if the new investigation does not appear.";
   }
   await assertNotStopped(options, event);
   try {
-    await client.triggerWorkflow(threadId, workflowId, event.agentId);
-  } catch {
+    await client.triggerWorkflow(threadId, workflowId, event.agentId, async () => {
+      await assertNotStopped(options, event);
+      if (executionId && attemptId)
+        await database.setPlainCorrectionCheckpoint(executionId, attemptId, {
+          ...checkpoint,
+          notice: uncertain,
+        });
+    });
+  } catch (error) {
+    if (error instanceof Error && error.message === "stopped_by_user") throw error;
     return uncertain;
   }
   if (executionId && attemptId)
     await database.setPlainCorrectionCheckpoint(executionId, attemptId, {
-      targetId,
+      ...checkpoint,
       notice: requested,
     });
   return requested;
@@ -880,7 +900,13 @@ export const plainReplyTool: OutputToolDefinition = {
   inputSchema: {
     type: "object",
     properties: {
-      content: { type: "string", minLength: 1, maxLength: 10000 },
+      content: {
+        type: "string",
+        minLength: 1,
+        maxLength: 10000,
+        description:
+          "For a marked findings-only request, leave room for the draft status within the 10,000-character note limit.",
+      },
       noDraftReason: {
         type: "string",
         enum: ["blocked", "already_answered"],
@@ -948,6 +974,20 @@ export function createPlainReplyExecutor(options: ReplyOptions): OutputExecutor 
     const body = customerDraft ? `${content}\n\n${customerDraft.markdown}` : content;
     if (customerDraft && body.length > 9800)
       throw new Error("plain_combined_note_and_draft_exceeds_9800");
+    let omission: string | undefined;
+    if (!customerDraft) {
+      const outcomes = {
+        blocked: "Composer draft blocked.",
+        already_answered: "Already answered. No composer draft needed.",
+      };
+      omission = noDraftReason
+        ? outcomes[noDraftReason]
+        : "No composer draft was supplied. Review the findings before replying.";
+      if (content.length + 2 + omission.length > 10000)
+        throw new Error(
+          `plain_shorten_findings_to_${10000 - 2 - omission.length}_characters_to_include_draft_status`,
+        );
+    }
     const threadId = event.threadId;
     const customerId = event.customerId;
     const lock = JSON.stringify(["plain-draft", event.workspaceId, event.agentId, threadId]);
@@ -972,28 +1012,19 @@ export function createPlainReplyExecutor(options: ReplyOptions): OutputExecutor 
         customerDraft,
       );
       const findings = discussionDraft && !result.includeDraftInNote ? content : body;
-      let omission;
-      if (!customerDraft && result.includeBody) {
-        const outcomes = {
-          blocked: "Composer draft blocked.",
-          already_answered: "Already answered. No composer draft needed.",
-        };
-        omission = noDraftReason
-          ? outcomes[noDraftReason]
-          : "No composer draft was supplied. Review the findings before replying.";
-      }
       const note = [
         result.notice,
-        result.includeBody
-          ? findings.slice(0, omission ? 10000 - omission.length - 2 : 10000)
-          : undefined,
-        omission,
+        result.includeBody ? findings : undefined,
+        result.includeBody ? omission : undefined,
       ]
         .filter(Boolean)
         .join("\n\n");
       if (!result.includeBody) {
         if (event.discussionId) {
           if (!input.attemptId) return deliver(options, event, note);
+          const discussion = await options.client.discussion(event.discussionId);
+          assertCurrentDiscussion(discussion, event);
+          await assertNotStopped(options, event);
           const status =
             note +
             `\n\nInvestigation reference: ${input.agentExecutionId}/${replyDigest.slice(0, 12)}`;
@@ -1004,7 +1035,7 @@ export function createPlainReplyExecutor(options: ReplyOptions): OutputExecutor 
             discussionStatus: true,
           });
           try {
-            return await deliver(options, event, status);
+            return await options.client.sendDiscussionMessage(event.discussionId, status);
           } catch (error) {
             if (definitelyRejected(error))
               await options.database.setPlainNoteCheckpoint(

@@ -93,8 +93,9 @@ export async function fixture(source: "plain.note" | "plain.discussion" = "plain
     async workflowCoversMessage() {
       throw new Error("unexpected workflow history lookup");
     },
-    async triggerWorkflow(...args) {
-      calls.push(["rerun", ...args]);
+    async triggerWorkflow(threadId, workflowId, agentId, beforeSubmit) {
+      await beforeSubmit?.();
+      calls.push(["rerun", threadId, workflowId, agentId]);
     },
     async generatedReplies() {
       return [];
