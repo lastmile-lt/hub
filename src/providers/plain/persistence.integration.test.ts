@@ -73,9 +73,81 @@ describe("Plain inbox persistence", () => {
           deliveryId: "plain-stop",
           payload: { ...event, source: "plain.stop", timestamp: "2026-10-22T10:01:00Z" },
         });
+        const execution = await database.insertAgentExecution({
+          organizationId: binding.organizationId,
+          projectId: binding.projectId,
+          machineId: null,
+          configurationRevisionId: revision.id,
+          triggerContext: null,
+          outputContext: null,
+        });
+        const attempt = await database.beginAgentExecutionOutput(
+          execution.id,
+          "plain.reply",
+          1,
+          new Date(),
+        );
+        assert.ok(attempt);
+        await database.setPlainNoteCheckpoint(execution.id, attempt.id, {
+          replyDigest: "reply",
+          noteDigest: "acknowledgement-uncertain",
+          composerPending: false,
+        });
+        const submittedAt = new Date();
+        await database.setPlainCorrectionCheckpoint(execution.id, attempt.id, {
+          handoffKey: "workflow-thread-target",
+          submittedAt: submittedAt.toISOString(),
+          targetId: "target",
+          notice: "requested",
+        });
+        await database.failAgentExecutionOutput(execution.id, attempt.id, new Date());
         await bundle.runtime.close();
         bundle = await open();
         database = createDatabase(bundle.runtime, bundle.locks);
+        assert.equal(
+          (await database.findAgentExecutionById(execution.id))?.outputDeliveryAttempts[attempt.id]
+            ?.plainNote?.noteDigest,
+          "acknowledgement-uncertain",
+        );
+        assert.equal(
+          await database.hasRecentPlainCorrection(
+            binding.projectId,
+            "workflow-thread-target",
+            submittedAt,
+          ),
+          true,
+        );
+        assert.equal(
+          await database.hasRecentPlainCorrection(binding.projectId, "other-target", submittedAt),
+          false,
+        );
+        assert.equal(
+          await database.hasRecentPlainCorrection(
+            binding.projectId,
+            "workflow-thread-target",
+            new Date(submittedAt.getTime() + 1),
+          ),
+          false,
+        );
+        const retry = await database.beginAgentExecutionOutput(
+          execution.id,
+          "plain.reply",
+          1,
+          new Date(),
+        );
+        assert.ok(retry);
+        await database.setPlainNoteCheckpoint(execution.id, retry.id, {
+          replyDigest: "retry",
+          noteDigest: "retry-digest",
+          composerPending: true,
+        });
+        await database.setPlainNoteCheckpoint(execution.id, retry.id, null);
+        assert.equal(
+          (await database.findAgentExecutionById(execution.id))?.outputDeliveryAttempts[retry.id]
+            ?.plainNote?.noteDigest,
+          undefined,
+        );
+
         const recovered = await database.pendingPlainEvents(binding, new Date());
         assert.equal(recovered.length, 2);
         assert.equal(recovered[0]?.source, "plain.stop");

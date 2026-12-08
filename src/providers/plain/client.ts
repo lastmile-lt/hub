@@ -1,6 +1,11 @@
+import { createHash } from "node:crypto";
 import { readBoundedRequestBody } from "../../http/request-body.js";
 import { z } from "zod";
 import { normalizeDraftMarker } from "./events.js";
+
+export function noteDigest(content: string): string {
+  return createHash("sha256").update(content).digest("hex");
+}
 
 const id = z.string().min(1);
 const pageInfoSchema = z.object({ hasPreviousPage: z.boolean() });
@@ -103,12 +108,10 @@ const draftStateSchema = z.object({
       }),
     })
     .nullable(),
-  generatedReplies: z.array(
-    z.object({
-      timelineEntryId: id.nullable(),
-      createdBy: z.object({ machineUserId: id.optional() }),
-    }),
-  ),
+});
+const generatedReplySchema = z.object({
+  timelineEntryId: id.nullable(),
+  createdBy: z.object({ machineUserId: id.optional() }),
 });
 const workflowDefinition = z.object({
   trigger: z.string(),
@@ -290,7 +293,25 @@ export interface PlainClient {
   ): Promise<{ workflowId: string | null } | null>;
   sourceWorkflow(threadId: string, customerId: string, noteId: string): Promise<string | null>;
   workflowCoversMessage(threadId: string, workflowId: string, since: number): Promise<boolean>;
-  triggerWorkflow(threadId: string, workflowId: string, agentId: string): Promise<void>;
+  workflowOpenedDiscussion(
+    threadId: string,
+    workflowId: string,
+    discussionId: string,
+  ): Promise<boolean>;
+  generatedReplies(threadId: string): Promise<z.infer<typeof generatedReplySchema>[]>;
+  hasInvestigationNote(
+    threadId: string,
+    customerId: string,
+    agentId: string,
+    since: string,
+    digest: string,
+  ): Promise<boolean>;
+  triggerWorkflow(
+    threadId: string,
+    workflowId: string,
+    agentId: string,
+    beforeSubmit?: () => Promise<void>,
+  ): Promise<void>;
   draftState(threadId: string): Promise<z.infer<typeof draftStateSchema>>;
   addGeneratedReply(threadId: string, timelineEntryId: string, markdown: string): Promise<void>;
   identity(): Promise<{ workspaceId: string; agentId: string }>;
@@ -298,7 +319,12 @@ export interface PlainClient {
   thread(id: string): Promise<PlainThread>;
   customerMembership(customerId: string): Promise<PlainMembership>;
   sendDiscussionMessage(id: string, content: string): Promise<void>;
-  createNote(threadId: string, customerId: string, content: string): Promise<void>;
+  createNote(
+    threadId: string,
+    customerId: string,
+    content: string,
+    plainText?: string,
+  ): Promise<void>;
   setStatus(id: string, status: "IN_PROGRESS" | "IDLE"): Promise<void>;
   /** File metadata of the latest 50 discussion messages and thread timeline entries. */
   messageFiles(input: {
@@ -347,8 +373,33 @@ export function createPlainClient(options: {
     const result = z
       .object({ data: z.unknown().optional(), errors: z.array(z.unknown()).optional() })
       .parse(payload);
-    if (result.errors?.length || result.data === undefined || result.data === null)
-      throw new Error("plain_graphql_error");
+    if (result.errors?.length) {
+      // Only export known error codes. Messages and extension data can contain customer text.
+      const error = z
+        .object({
+          extensions: z.object({
+            code: z.enum([
+              "FORBIDDEN",
+              "UNAUTHENTICATED",
+              "BAD_USER_INPUT",
+              "GRAPHQL_VALIDATION_FAILED",
+              "INTERNAL_SERVER_ERROR",
+            ]),
+          }),
+        })
+        .safeParse(result.errors[0]);
+      // A nested mutation-field error can follow an accepted write. Keep it uncertain.
+      const nested = result.errors.some(
+        (item) => z.object({ path: z.array(z.unknown()).min(2) }).safeParse(item).success,
+      );
+      if (nested && document.startsWith("mutation")) throw new Error("plain_graphql_error");
+      throw new Error(
+        error.success
+          ? `plain_graphql_${error.data.extensions.code.toLowerCase()}`
+          : "plain_graphql_error",
+      );
+    }
+    if (result.data === undefined || result.data === null) throw new Error("plain_graphql_error");
     return result.data;
   }
   async function mutate(
@@ -363,7 +414,8 @@ export function createPlainClient(options: {
     const result = z.record(z.string(), z.object({ error: z.unknown().nullable() })).parse(data)[
       name
     ];
-    if (result === undefined || result.error !== null) throw new Error("plain_mutation_error");
+    if (result === undefined) throw new Error("plain_mutation_error");
+    if (result.error !== null) throw new Error("plain_mutation_rejected");
   }
   return {
     async discussionOrigin(discussionId) {
@@ -467,8 +519,8 @@ export function createPlainClient(options: {
         if (
           edges.some(
             ({ node }) =>
-              node.executionStatus === "QUEUED" ||
-              (["RUNNING", "WAITING", "SUCCESS"].includes(node.executionStatus) &&
+              (node.executionStatus === "QUEUED" && !node.startedAt) ||
+              (["QUEUED", "RUNNING", "WAITING"].includes(node.executionStatus) &&
                 node.startedAt &&
                 Date.parse(node.startedAt.iso8601) >= since),
           )
@@ -481,7 +533,112 @@ export function createPlainClient(options: {
       } while (after);
       return false;
     },
-    async triggerWorkflow(threadId, workflowId, agentId) {
+    async workflowOpenedDiscussion(threadId, workflowId, discussionId) {
+      let after: string | null = null;
+      const page = z.object({
+        edges: z.array(
+          z.object({
+            node: z.object({
+              stepExecutions: z.array(
+                z.object({
+                  entities: z.array(z.object({ entityType: z.string(), entityId: id })),
+                }),
+              ),
+            }),
+          }),
+        ),
+        pageInfo: z.object({ hasNextPage: z.boolean(), endCursor: id.nullable() }),
+      });
+      do {
+        const data = await query(
+          `query($thread: ID!, $workflow: ID!, $after: String) {
+          workflowExecutionsByEntity(filters: {entityType: THREAD, entityId: $thread, workflowId: $workflow}, first: 50, after: $after) {
+            edges { node { stepExecutions { entities { entityType entityId } } } }
+            pageInfo { hasNextPage endCursor }
+          }
+        }`,
+          { thread: threadId, workflow: workflowId, after },
+        );
+        const result = z
+          .object({ workflowExecutionsByEntity: page })
+          .parse(data).workflowExecutionsByEntity;
+        if (
+          result.edges.some(({ node }) =>
+            node.stepExecutions.some((step) =>
+              step.entities.some(
+                (entity) =>
+                  entity.entityType === "SIDEKICK_DISCUSSION" && entity.entityId === discussionId,
+              ),
+            ),
+          )
+        )
+          return true;
+        if (!result.pageInfo.hasNextPage) return false;
+        if (!result.pageInfo.endCursor || after === result.pageInfo.endCursor)
+          throw new Error("plain_invalid_cursor");
+        after = result.pageInfo.endCursor;
+      } while (after);
+      return false;
+    },
+    async generatedReplies(threadId) {
+      const data = await query(
+        `query($id: ID!) { generatedReplies(threadId: $id) {
+        timelineEntryId createdBy { ... on MachineUserActor { machineUserId } }
+      } }`,
+        { id: threadId },
+      );
+      const { generatedReplies } = z
+        .object({ generatedReplies: z.array(generatedReplySchema).nullable() })
+        .parse(data);
+      if (generatedReplies === null) throw new Error("plain_generated_replies_unavailable");
+      return generatedReplies;
+    },
+    async hasInvestigationNote(threadId, customerId, agentId, since, digest) {
+      let after: string | null = null;
+      const page = z.object({
+        edges: z.array(
+          z.object({
+            node: z.object({
+              timestamp: z.object({ iso8601: z.iso.datetime({ offset: true }) }),
+              actor: z.object({ machineUserId: id.optional() }),
+              entry: z.object({ text: z.string() }),
+            }),
+          }),
+        ),
+        pageInfo: z.object({ hasNextPage: z.boolean(), endCursor: id.nullable() }),
+      });
+      do {
+        const data = await query(
+          `query($id: ID!, $after: String) {
+          thread(threadId: $id) { id customer {id} timelineEntries(filters: {entryTypes: [NOTE]},
+            sortBy: {field: TIMESTAMP, direction: DESC}, first: 20, after: $after) {
+            edges { node { timestamp {iso8601} actor {... on MachineUserActor {machineUserId}}
+              entry {... on NoteEntry {text}} } } pageInfo {hasNextPage endCursor}
+          } }
+        }`,
+          { id: threadId, after },
+        );
+        const { thread } = z
+          .object({
+            thread: z.object({ id, customer: z.object({ id }), timelineEntries: page }).nullable(),
+          })
+          .parse(data);
+        if (!thread || thread.id !== threadId || thread.customer.id !== customerId)
+          throw new Error("plain_thread_customer_mismatch");
+        for (const { node } of thread.timelineEntries.edges) {
+          if (Date.parse(node.timestamp.iso8601) < Date.parse(since)) return false;
+          if (node.actor.machineUserId === agentId && noteDigest(node.entry.text) === digest)
+            return true;
+        }
+        const { pageInfo } = thread.timelineEntries;
+        if (!pageInfo.hasNextPage) return false;
+        if (!pageInfo.endCursor || after === pageInfo.endCursor)
+          throw new Error("plain_invalid_cursor");
+        after = pageInfo.endCursor;
+      } while (after);
+      return false;
+    },
+    async triggerWorkflow(threadId, workflowId, agentId, beforeSubmit) {
       // The workflow is editable in Plain. Verify the published revision, including when
       // an unpublished edit differs from it, before letting it act on the customer thread.
       const { workflow } = publishedWorkflow.parse(
@@ -531,20 +688,17 @@ export function createPlainClient(options: {
           .safeParse(JSON.parse(step.payload)).success
       )
         throw new Error("plain_draft_workflow_not_internal_draft");
+      await beforeSubmit?.();
       await mutate("triggerWorkflow", "TriggerWorkflowInput", { threadId, workflowId });
     },
     async draftState(threadId) {
-      // Plain returns suggestions for the latest inbound message. Read only their provenance.
       return draftStateSchema.parse(
         await query(
           `query($id: ID!) {
           thread(threadId: $id) { id status customer { id }
-            timelineEntries(last: 1, filters: { isMessage: true }) {
+            timelineEntries(first: 1, sortBy: {field: TIMESTAMP, direction: DESC}, filters: { isMessage: true }) {
               edges { node { id timestamp { iso8601 } actor { __typename } } }
             }
-          }
-          generatedReplies(threadId: $id) {
-            timelineEntryId createdBy { ... on MachineUserActor { machineUserId } }
           }
         }`,
           { id: threadId },
@@ -576,7 +730,7 @@ export function createPlainClient(options: {
     async thread(threadId) {
       const data = await query(
         `query($id: ID!) { thread(threadId: $id) { id title account { ${accountSelection} } customer { id fullName company { id name } }
-        timelineEntries(last: 50) { edges { node { id actor { __typename } entry { __typename } llmText timestamp { iso8601 } } } pageInfo { hasPreviousPage } } } }`,
+        timelineEntries(sortBy: {field: TIMESTAMP, direction: ASC}, last: 50) { edges { node { id actor { __typename } entry { __typename } llmText timestamp { iso8601 } } } pageInfo { hasPreviousPage } } } }`,
         { id: threadId },
       );
       return z.object({ thread: threadSchema }).parse(data).thread;
@@ -600,11 +754,11 @@ export function createPlainClient(options: {
         discussionId,
         markdownContent,
       }),
-    createNote: (threadId, customerId, content) =>
+    createNote: (threadId, customerId, content, plainText) =>
       mutate("createNote", "CreateNoteInput", {
         threadId,
         customerId,
-        text: content,
+        text: plainText ?? content,
         markdown: content,
       }),
     setStatus: (discussionId, agentStatus) =>
@@ -648,7 +802,7 @@ export function createPlainClient(options: {
           )
           .join(" ");
         const data = await query(
-          `query($id: ID!) { thread(threadId: $id) { timelineEntries(last: 50) {
+          `query($id: ID!) { thread(threadId: $id) { timelineEntries(sortBy: {field: TIMESTAMP, direction: ASC}, last: 50) {
           edges { node { id timestamp { iso8601 } entry { ${fragments} } } }
           pageInfo { hasPreviousPage } } } }`,
           { id: threadId },

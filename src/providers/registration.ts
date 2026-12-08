@@ -73,6 +73,7 @@ export interface ProviderOutputRegistration {
   type: string;
   tool: OutputToolDefinition;
   available?: (outputContext: unknown) => boolean;
+  replayKey?: (context: unknown, args: Record<string, unknown>) => string | undefined;
   execute: OutputExecutor;
 }
 

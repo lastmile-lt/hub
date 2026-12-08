@@ -41,6 +41,7 @@ export interface OutputCapability {
   readonly type: string;
   readonly tool: OutputToolDefinition;
   readonly available?: (outputContext: unknown) => boolean;
+  readonly replayKey?: (context: unknown, args: Record<string, unknown>) => string | undefined;
   readonly execute: OutputExecutor;
 }
 

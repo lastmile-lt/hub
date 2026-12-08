@@ -37,6 +37,8 @@ import type { DatabaseRuntime, QueryHandle, QueryRow } from "./runtime/index.js"
 import type { Locks } from "./runtime/locks/index.js";
 import type {
   AgentExecutionOutputAttempt,
+  PlainNoteCheckpoint,
+  PlainCorrectionCheckpoint,
   AgentExecutionRecord,
   AttachmentProvider,
   AttachmentRecord,
@@ -2408,6 +2410,7 @@ class PgDatabase implements Database {
     outputType: string,
     maxOutputs: number | undefined,
     startedAt: Date,
+    replayKey?: string,
   ): Promise<AgentExecutionOutputAttempt | undefined> {
     try {
       return await this.pool.transaction(async (client) => {
@@ -2420,6 +2423,19 @@ class PgDatabase implements Database {
           return undefined;
         }
         const execution = toAgentExecutionRecord(row);
+        if (
+          replayKey &&
+          outputType === "plain.reply" &&
+          (execution.status === "running" || execution.status === "spawning")
+        ) {
+          const completed = Object.values(execution.outputDeliveryAttempts).find(
+            (previous) =>
+              previous.status === "succeeded" &&
+              previous.outputType === outputType &&
+              previous.plainNote?.replyDigest === replayKey,
+          );
+          if (completed) return completed;
+        }
         const activeAttempts = Object.values(execution.outputDeliveryAttempts).filter(
           (attempt) =>
             attempt.outputType === outputType &&
@@ -2459,6 +2475,47 @@ class PgDatabase implements Database {
     } catch (error) {
       throw toDatabaseError(error);
     }
+  }
+
+  async hasRecentPlainCorrection(projectId: string, handoffKey: string, since: Date) {
+    const result = await this.pool.query(
+      `select 1 from agent_executions e
+      where project_id=$1 and (completed_at is null or completed_at >= $3::timestamptz)
+        and exists (select 1 from jsonb_each(e.output_delivery_attempts) as a
+          where a.value->'plainCorrection'->>'handoffKey'=$2
+          and a.value->'plainCorrection'->>'submittedAt' >= $4)
+      limit 1`,
+      [projectId, handoffKey, since, since.toISOString()],
+    );
+    return result.rows.length > 0;
+  }
+  async setPlainCorrectionCheckpoint(
+    executionId: string,
+    attemptId: string,
+    correction: PlainCorrectionCheckpoint,
+  ) {
+    const result = await this.pool.query(
+      `update agent_executions set output_delivery_attempts = jsonb_set(output_delivery_attempts, array[$2, 'plainCorrection'], $3::jsonb)
+      where id = $1 and output_delivery_attempts -> $2 ->> 'outputType'='plain.reply' and output_delivery_attempts -> $2 ->> 'status'='pending' returning id`,
+      [executionId, attemptId, JSON.stringify(correction)],
+    );
+    if (!result.rows.length) throw new Error("plain_output_attempt_unavailable");
+  }
+
+  async setPlainNoteCheckpoint(
+    executionId: string,
+    attemptId: string,
+    note: PlainNoteCheckpoint | null,
+  ) {
+    const result = await this.pool.query(
+      `update agent_executions set output_delivery_attempts =
+         case when $3::jsonb is null then output_delivery_attempts #- array[$2, 'plainNote']
+           else jsonb_set(output_delivery_attempts, array[$2, 'plainNote'], $3::jsonb) end
+       where id = $1 and output_delivery_attempts -> $2 ->> 'outputType' = 'plain.reply'
+         and output_delivery_attempts -> $2 ->> 'status' in ('pending','succeeded') returning id`,
+      [executionId, attemptId, note && JSON.stringify(note)],
+    );
+    if (!result.rows.length) throw new Error("plain_output_attempt_unavailable");
   }
 
   async completeAgentExecutionOutput(
@@ -2502,9 +2559,17 @@ class PgDatabase implements Database {
           );
           return undefined;
         }
+        const alreadyCounted =
+          attempt.plainNote &&
+          Object.values(execution.outputDeliveryAttempts).some(
+            (previous) =>
+              previous.status === "succeeded" &&
+              previous.plainNote?.replyDigest === attempt.plainNote?.replyDigest,
+          );
         const outputEmissions = {
           ...execution.outputEmissions,
-          [attempt.outputType]: (execution.outputEmissions[attempt.outputType] ?? 0) + 1,
+          [attempt.outputType]:
+            (execution.outputEmissions[attempt.outputType] ?? 0) + (alreadyCounted ? 0 : 1),
         };
         const updated = await client.query<AgentExecutionRow>(
           `update agent_executions

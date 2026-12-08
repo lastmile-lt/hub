@@ -198,9 +198,48 @@ function toOutputDeliveryAttempts(
     ) {
       continue;
     }
-    attempts[id] = { id, outputType, status, startedAt, leaseExpiresAt, completedAt: completedAt! };
+    const note = raw["plainNote"];
+    const correction = raw["plainCorrection"];
+    attempts[id] = {
+      id,
+      outputType,
+      status,
+      startedAt,
+      leaseExpiresAt,
+      completedAt: completedAt!,
+      ...plainCorrectionCheckpoint(correction),
+      ...plainNoteCheckpoint(note),
+    };
   }
   return attempts;
+}
+
+function plainCorrectionCheckpoint(value: unknown) {
+  if (!isRecord(value)) return {};
+  const { handoffKey, submittedAt, targetId, notice } = value;
+  if (
+    typeof handoffKey !== "string" ||
+    typeof submittedAt !== "string" ||
+    typeof targetId !== "string" ||
+    typeof notice !== "string"
+  )
+    return {};
+  return { plainCorrection: { handoffKey, submittedAt, targetId, notice } };
+}
+function plainNoteCheckpoint(note: unknown) {
+  return isRecord(note) &&
+    typeof note["noteDigest"] === "string" &&
+    typeof note["replyDigest"] === "string" &&
+    typeof note["composerPending"] === "boolean"
+    ? {
+        plainNote: {
+          noteDigest: note["noteDigest"],
+          replyDigest: note["replyDigest"],
+          composerPending: note["composerPending"],
+          ...(note["discussionStatus"] === true ? { discussionStatus: true } : {}),
+        },
+      }
+    : {};
 }
 
 function toDate(value: unknown): Date | undefined {

@@ -385,6 +385,7 @@ async function executeOutputCall(
     output.declaration.type,
     output.declaration.max,
     options.now?.() ?? new Date(),
+    output.capability.replayKey?.(execution.outputContext, args),
   );
   if (attempt === undefined) {
     reportFailure(

@@ -9,6 +9,7 @@ import {
   createPlainProvider,
   createPlainReplyExecutor,
   plainReplyTool,
+  plainReplayKey,
   routePlainDraftInvestigations,
 } from "./provider.js";
 import { createPlainWebhookSource } from "./webhook.js";
@@ -91,6 +92,18 @@ export async function createPlainRegistration(options: {
       requireVerified();
       return client.workflowCoversMessage(...args);
     },
+    workflowOpenedDiscussion: (...args) => {
+      requireVerified();
+      return client.workflowOpenedDiscussion(...args);
+    },
+    generatedReplies: (id) => {
+      requireVerified();
+      return client.generatedReplies(id);
+    },
+    hasInvestigationNote: (...args) => {
+      requireVerified();
+      return client.hasInvestigationNote(...args);
+    },
     triggerWorkflow: (...args) => {
       requireVerified();
       return client.triggerWorkflow(...args);
@@ -119,9 +132,9 @@ export async function createPlainRegistration(options: {
       requireVerified();
       return client.sendDiscussionMessage(id, content);
     },
-    createNote: (threadId, customerId, content) => {
+    createNote: (...args) => {
       requireVerified();
-      return client.createNote(threadId, customerId, content);
+      return client.createNote(...args);
     },
     setStatus: (id, status) => {
       requireVerified();
@@ -203,6 +216,7 @@ export async function createPlainRegistration(options: {
       {
         type: "plain.reply",
         tool: plainReplyTool,
+        replayKey: plainReplayKey,
         available: outputContextProvider("plain"),
         execute: createPlainReplyExecutor(replyOptions),
       },
