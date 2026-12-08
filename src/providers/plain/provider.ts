@@ -882,6 +882,8 @@ function definitelyRejected(error: unknown) {
       "plain_mutation_rejected",
       "plain_http_401",
       "plain_http_403",
+      // Plain refuses a rate-limited request before running it.
+      "plain_http_429",
       "plain_graphql_graphql_validation_failed",
       "plain_graphql_unauthenticated",
       "plain_graphql_forbidden",

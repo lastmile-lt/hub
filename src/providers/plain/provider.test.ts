@@ -363,7 +363,7 @@ describe("Plain internal investigations", () => {
     await send(content);
     assert.equal(f.calls[0]?.[3], content + "\n\n" + status);
   });
-  it.each(["rejected", "forbidden", "accepted", "uncertain"] as const)(
+  it.each(["rejected", "forbidden", "rate_limited", "accepted", "uncertain"] as const)(
     "reconciles a %s note write on retry after the composer succeeded",
     async (outcome) => {
       const { f, event, draft, thread } = await draftFixture();
@@ -381,6 +381,7 @@ describe("Plain internal investigations", () => {
         writes++;
         if (writes === 1 && outcome === "rejected") throw new Error("plain_mutation_rejected");
         if (writes === 1 && outcome === "forbidden") throw new Error("plain_http_403");
+        if (writes === 1 && outcome === "rate_limited") throw new Error("plain_http_429");
         if (outcome !== "uncertain") acceptedText = plainText;
         if (writes === 1) throw new Error("timeout after submit");
       };
@@ -415,7 +416,10 @@ describe("Plain internal investigations", () => {
       if (outcome === "accepted") thread.status = "DONE";
       if (outcome === "uncertain") await assert.rejects(run(), /plain_note_delivery_uncertain/u);
       else await run();
-      assert.equal(writes, outcome === "rejected" || outcome === "forbidden" ? 2 : 1);
+      assert.equal(
+        writes,
+        outcome === "rejected" || outcome === "forbidden" || outcome === "rate_limited" ? 2 : 1,
+      );
       assert.equal(f.calls.filter(([kind]) => kind === "suggestion").length, 1);
       if (outcome === "rejected") {
         await run();
