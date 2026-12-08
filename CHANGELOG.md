@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.12.0-pickitoo.5 - 2026-12-08
+
+### Fixed
+
+- Plain: a marked note or workflow discussion investigates and answers the newest public message of the thread, from customers and teammates, using the most recent 50 timeline entries. Hub checks the thread, customer, discussion and target message again before it posts. ([#14](https://github.com/lastmile-lt/hub/pull/14))
+- Plain: when Hub cannot read or write the composer suggestion, the verified findings and the proposed wording stay in the internal note, which names the failed composer step. A marked request without a draft can pass `noDraftReason: "blocked"` or `"already_answered"`. ([#14](https://github.com/lastmile-lt/hub/pull/14))
+- Plain: a newer customer message suppresses stale output in both places. The `PLAIN_HUB_DRAFT_WORKFLOW_ID` rerun checks the originating workflow, including manual launches, and two finishing investigations no longer launch it twice. A completed launcher alone no longer counts as a delivered investigation. ([#14](https://github.com/lastmile-lt/hub/pull/14))
+- Plain: a retry of the same reply repairs a partial delivery (a missing composer suggestion or an unacknowledged note) within the original output allowance and never writes a second findings note. A note write that Plain refused, including with 429, can be retried. ([#14](https://github.com/lastmile-lt/hub/pull/14))
+
+### Upgrade notes
+
+- No migrations and no new Plain key permissions. The new delivery checkpoints are stored in the existing output-attempt record.
+
 ## 0.12.0-pickitoo.4 - 2026-12-04
 
 ### Added
