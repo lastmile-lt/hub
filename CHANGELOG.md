@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.12.0-pickitoo.6 - 2026-12-30
+
+### Security
+
+- Update `better-auth` to 1.7.16 (CVE-2026-114607, CVE-2026-141323), TanStack Start to 1.168.60 (CVE-2026-102989) and `seroval` to 1.8.9 (CVE-2026-104846 and later advisories). ([#15](https://github.com/lastmile-lt/hub/pull/15))
+
+### Changed
+
+- `POST /api/auth/sign-in/social` with a provider ID token answers 403 instead of 401 when registration is closed to that email. The browser sign-in still returns to the sign-in card with `error=registration_closed`. ([#15](https://github.com/lastmile-lt/hub/pull/15))
+- First-run setup refuses an operator password over 128 characters, the limit every other password already has. ([#15](https://github.com/lastmile-lt/hub/pull/15))
+
+### Upgrade notes
+
+- No migrations and no new settings. Existing sessions and passwords keep working, except a first-run operator password over 128 characters: change it before upgrading, because sign-in now refuses it. A Google or GitHub sign-in that is open in a browser during the upgrade has to be started again.
+
 ## 0.12.0-pickitoo.5 - 2026-12-08
 
 ### Fixed
