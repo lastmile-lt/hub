@@ -3,6 +3,7 @@ import { z } from "zod";
 export const REGISTRATION_MODES = ["open", "invite_only", "disabled"] as const;
 export const ORGANIZATION_CREATION_MODES = ["open", "disabled"] as const;
 export const PASSWORD_MIN_LENGTH = 12;
+export const PASSWORD_MAX_LENGTH = 128;
 
 export type RegistrationMode = (typeof REGISTRATION_MODES)[number];
 export type OrganizationCreationMode = (typeof ORGANIZATION_CREATION_MODES)[number];
@@ -24,7 +25,7 @@ const organizationCreationSchema = z.enum(ORGANIZATION_CREATION_MODES);
 const bootstrapPasswordSchema = z
   .string()
   .min(PASSWORD_MIN_LENGTH, "PASEO_BOOTSTRAP_OWNER_PASSWORD must be at least 12 characters")
-  .max(128, "PASEO_BOOTSTRAP_OWNER_PASSWORD must not exceed 128 characters")
+  .max(PASSWORD_MAX_LENGTH, "PASEO_BOOTSTRAP_OWNER_PASSWORD must not exceed 128 characters")
   .refine((value) => value.trim().length > 0, "PASEO_BOOTSTRAP_OWNER_PASSWORD must not be blank")
   .refine(
     (value) =>

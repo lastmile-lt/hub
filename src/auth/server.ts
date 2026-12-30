@@ -16,6 +16,7 @@ import {
 } from "../instance-setup/index.js";
 import {
   defaultInstanceAuthPolicy,
+  PASSWORD_MAX_LENGTH,
   PASSWORD_MIN_LENGTH,
   type InstanceAuthPolicy,
 } from "./instance-policy.js";
@@ -180,6 +181,7 @@ export function createAuthServer(options: AuthServerOptions): AuthServer {
     emailAndPassword: {
       enabled: true,
       minPasswordLength: PASSWORD_MIN_LENGTH,
+      maxPasswordLength: PASSWORD_MAX_LENGTH,
       requireEmailVerification: accountMailer !== undefined,
       revokeSessionsOnPasswordReset: true,
       ...(accountMailer === undefined
@@ -385,6 +387,13 @@ export function createAuthServer(options: AuthServerOptions): AuthServer {
     },
     async claimInstance(operator, headers) {
       requireBrowserOrigin(headers, headersBrowserOrigin(headers, browserOrigin));
+      // Sign-in refuses a longer password, so claiming with one would lock the operator out.
+      if (operator.password.length > PASSWORD_MAX_LENGTH) {
+        throw new APIError("BAD_REQUEST", {
+          code: "PASSWORD_TOO_LONG",
+          message: "Password too long",
+        });
+      }
       const claim = await instanceSetup.claim(operator);
       if (claim.status !== "claimed") return claim;
       // The account exists and owns the instance the moment the claim commits; signing in here

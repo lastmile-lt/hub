@@ -110,6 +110,25 @@ describe("first-run claim at the browser boundary", () => {
     }
   }, 120_000);
 
+  it("refuses a password sign-in would not accept and leaves the instance unclaimed", async () => {
+    const instance = await startInstance(postgres, "browser_claim_long_password");
+    try {
+      await assert.rejects(
+        instance.auth.claimInstance!({ ...operator, password: "p".repeat(129) }, browserHeaders()),
+        { message: "Password too long" },
+      );
+      assert.equal((await readAccountState(instance.auth)).status, "instanceSetupRequired");
+
+      const longest = { ...operator, password: "p".repeat(128) };
+      assert.deepEqual(await instance.auth.claimInstance!(longest, browserHeaders()), {
+        status: "claimed",
+      });
+      await signIn(instance.auth, longest.email, longest.password);
+    } finally {
+      await instance.close();
+    }
+  }, 120_000);
+
   /**
    * A pool's worth of real Better Auth signups against one claim. The claim's table lock is the
    * only serialization, and it is held inside the claim's own transaction, so no registration
