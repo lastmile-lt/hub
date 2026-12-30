@@ -133,7 +133,7 @@ describe("registration policy boundary", () => {
   it("refuses new social accounts when registration is disabled and still signs existing people in", async () => {
     const { auth, url } = await startAuth("disabled", SOCIAL_SIGN_IN);
     const closed = await googleSignIn(auth, "stranger@example.test");
-    assert.equal(closed.status, 401);
+    assert.equal(closed.status, 403);
     assert.equal(await failureMessage(closed), "registration closed");
     assert.equal(await userCount(url), 0);
 
@@ -147,12 +147,12 @@ describe("registration policy boundary", () => {
     const { auth, url } = await startAuth("invite_only", SOCIAL_SIGN_IN);
     const invitation = await seedInvitation(url, "invited-google@example.test", "pending");
     const returnPath = `/?invitation=${invitation}`;
-    assert.equal((await googleSignIn(auth, "invited-google@example.test")).status, 401);
-    assert.equal((await googleSignIn(auth, "other@example.test", { returnPath })).status, 401);
+    assert.equal((await googleSignIn(auth, "invited-google@example.test")).status, 403);
+    assert.equal((await googleSignIn(auth, "other@example.test", { returnPath })).status, 403);
     assert.equal(
       (await googleSignIn(auth, "invited-google@example.test", { returnPath: "/?invitation=x" }))
         .status,
-      401,
+      403,
     );
     assert.equal(await userCount(url), 1);
     assert.equal(
@@ -207,12 +207,31 @@ describe("registration policy boundary", () => {
     const callback = new URL("http://localhost:3000/api/auth/callback/github");
     callback.searchParams.set("state", authorization.searchParams.get("state") ?? "");
     callback.searchParams.set("code", "granted");
-    const returned = await whileGitHubDropsTheEmailLookup(() =>
-      auth.handle(new Request(callback, { headers: { cookie: requestCookies(started) } })),
+    const returned = await whileGitHubAnswersTheEmailLookup(
+      () => Promise.reject(new TypeError("fetch failed")),
+      () => auth.handle(new Request(callback, { headers: { cookie: requestCookies(started) } })),
     );
     assert.equal(returned.status, 302);
     assert.equal(returned.headers.get("location"), "/?error=internal_server_error");
     await auth.close();
+  }, 120_000);
+
+  it("sends the reason a provider account was refused to the sign-in card", async () => {
+    const closed = await startAuth("disabled", SOCIAL_SIGN_IN);
+    assert.equal(
+      await githubCallbackError(closed.auth, "stranger@example.test"),
+      "registration_closed",
+    );
+    assert.equal(await userCount(closed.url), 0);
+    await closed.auth.close();
+
+    const open = await startAuth("open", SOCIAL_SIGN_IN);
+    assert.equal((await rawSignUp(open.auth, "password@example.test")).status, 200);
+    assert.equal(
+      await githubCallbackError(open.auth, "password@example.test"),
+      "account_not_linked",
+    );
+    await open.auth.close();
   }, 120_000);
 
   it("keeps social routes closed for providers this Hub has not configured", async () => {
@@ -350,11 +369,30 @@ async function socialSignIn(
   );
 }
 
+/** The `error` a GitHub sign-in for this verified address returns to the page it started from. */
+async function githubCallbackError(auth: AuthServer, email: string): Promise<string | null> {
+  const started = await socialSignIn(auth, "github", "/");
+  const authorization = new URL(z.object({ url: z.string() }).parse(await started.json()).url);
+  const callback = new URL("http://localhost:3000/api/auth/callback/github");
+  callback.searchParams.set("state", authorization.searchParams.get("state") ?? "");
+  callback.searchParams.set("code", "granted");
+  const returned = await whileGitHubAnswersTheEmailLookup(
+    () => Promise.resolve(Response.json([{ email, primary: true, verified: true }])),
+    () => auth.handle(new Request(callback, { headers: { cookie: requestCookies(started) } })),
+  );
+  assert.equal(returned.status, 302);
+  const location = new URL(returned.headers.get("location") ?? "", "http://localhost:3000");
+  return location.searchParams.get("error");
+}
+
 /**
- * Stands in for GitHub: the token exchange and profile succeed, then the connection drops while
- * Hub reads the account's email addresses.
+ * Stands in for GitHub: the token exchange and profile succeed, and `emails` answers when Hub
+ * reads the account's email addresses.
  */
-async function whileGitHubDropsTheEmailLookup<T>(run: () => Promise<T>): Promise<T> {
+async function whileGitHubAnswersTheEmailLookup<T>(
+  emails: () => Promise<Response>,
+  run: () => Promise<T>,
+): Promise<T> {
   const network = globalThis.fetch;
   globalThis.fetch = (input, init) => {
     const url = input instanceof Request ? input.url : input.toString();
@@ -367,7 +405,7 @@ async function whileGitHubDropsTheEmailLookup<T>(run: () => Promise<T>): Promise
       return Promise.resolve(Response.json({ id: 1, login: "octocat", name: "Octo", email: null }));
     }
     if (url === "https://api.github.com/user/emails") {
-      return Promise.reject(new TypeError("fetch failed"));
+      return emails();
     }
     return network(input, init);
   };

@@ -219,7 +219,13 @@ export function createAuthServer(options: AuthServerOptions): AuthServer {
               user.email,
               invitationInReturnPath(await socialReturnPath(context), options.baseURL),
             );
-            if (!admitted) throw new APIError("FORBIDDEN", { message: "registration closed" });
+            // Better Auth returns the browser to the sign-in card only for an error with a code.
+            if (!admitted) {
+              throw new APIError("FORBIDDEN", {
+                code: "registration_closed",
+                message: "registration closed",
+              });
+            }
           },
         },
       },
